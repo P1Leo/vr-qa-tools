@@ -2,6 +2,13 @@
 
 ## VR Log Inspector
 
+### 1.10 · 2026-10-28
+
+- **Desplazamiento automático fiable:** la casilla pasa a llamarse **Auto-scroll** (antes *Follow*). Mientras está activada, la vista se mantiene en la última línea aunque se abra el panel de detalle, aparezca un aviso o cambie el tamaño del texto o de las filas. Antes, en esos casos dejaba de seguir el final sin avisar, o se desactivaba sola.
+- Auto-scroll solo se desactiva cuando tú subes (rueda, barra de desplazamiento o Re Pág) o saltas a una línea, y se vuelve a activar sola si bajas hasta el final.
+- **Botón ↓ Latest:** aparece sobre el log cuando Auto-scroll está desactivado, con cuántas líneas nuevas han llegado. Un clic lleva al final y reactiva el desplazamiento.
+- Atajos **Fin** (ir a la última línea y reactivar Auto-scroll) e **Inicio** (ir a la primera).
+
 ### 1.9 · 2026-10-27
 
 - **Visores por Wi-Fi sin comandos:** nuevo botón **Wi-Fi** en la barra superior. **Switch to Wi-Fi** pasa a Wi-Fi un visor conectado por cable con un clic: obtiene su IP, activa la depuración por Wi-Fi y se conecta.
@@ -86,4 +93,4 @@
 ### 0.1 · 2026-10-21
 
 - Primera versión, en pruebas: graba a la vez logcat, vídeo (scrcpy o el grabador del visor), métricas de rendimiento y marcadores (notas, capturas, crashes, ANR, excepciones de Unity, caídas de FPS) y lo empaqueta en un zip con un informe HTML.
-- Aún no incluye las mejoras de VR Log Inspector 1.1–1.9 (temas, tamaño de texto, descarga automática de adb, lanzadores).
+- Aún no incluye las mejoras de VR Log Inspector 1.1–1.10 (temas, tamaño de texto, descarga automática de adb, lanzadores).

@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-TOOL_VERSION = "1.9"
+TOOL_VERSION = "1.10"
 ADB = None
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # hide console windows on Windows
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -1448,6 +1448,10 @@ section.logs > .toolbar{grid-row:1;grid-column:1}
 section.logs > .cols{grid-row:2;grid-column:1}
 section.logs > .viewport{grid-row:3;grid-column:1}
 section.logs > .detail{grid-row:4;grid-column:1}
+.jumpl{grid-row:3;grid-column:1;justify-self:center;align-self:end;margin-bottom:14px;z-index:3;border-radius:999px;
+  background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600;padding:6px 16px;box-shadow:0 6px 18px rgba(0,0,0,.35)}
+.jumpl[hidden]{display:none}
+.jumpl span{font-weight:400;margin-left:6px}
 /* issues + bookmarks drawer: shares rows 2-3 of the log pane, on the right */
 .drawer{grid-row:2 / 4;grid-column:1;justify-self:end;align-self:stretch;width:min(calc(400px * var(--fs)), 65%);z-index:4;
   background:var(--panel);border-left:1px solid var(--line);box-shadow:-10px 0 24px rgba(0,0,0,.25);display:flex;flex-direction:column;min-height:0}
@@ -1759,7 +1763,7 @@ mark{background:color-mix(in srgb, var(--accent) 35%, transparent);color:inherit
     </select>
     <button id="export" class="primary">Export</button>
     <button id="bugBtn" title="Copy a summary for a bug report: device, app versions, issues found and bookmarked lines">Copy bug summary</button>
-    <label class="chk" title="Keep the newest line in view"><input type="checkbox" id="follow" checked> Follow</label>
+    <label class="chk" title="Keep the newest line in view. It turns off when you scroll up or jump to a line; press End or the Latest button to turn it back on."><input type="checkbox" id="follow" checked> Auto-scroll</label>
     <button id="clearLogs" class="danger" title="Clear the lines in this viewer">Clear</button>
     <button id="sideBtn" aria-controls="side" aria-expanded="true" title="Show or hide the filter panel">Hide filters</button>
     <button id="issuesBtn" aria-controls="drawer" title="Crashes, ANRs, exceptions and other problems found in the log (F8 next, Shift+F8 previous)">Issues<span class="badge" id="issuesCnt">0</span></button>
@@ -1768,6 +1772,7 @@ mark{background:color-mix(in srgb, var(--accent) 35%, transparent);color:inherit
   <div class="cols" aria-hidden="true">
     <div></div><div></div><div class="t">Time</div><div class="p">PID / TID</div><div>L</div><div>Tag</div><div>Message</div>
   </div>
+  <button class="jumpl" id="jumpLatest" hidden title="Go to the newest line and turn auto-scroll back on (End)">↓ Latest<span id="jumpCount"></span></button>
   <aside class="drawer" id="drawer" hidden aria-label="Issues and bookmarks">
     <div class="dh">
       <div class="tabs" role="tablist">
@@ -2010,7 +2015,7 @@ function rebuild(keepScroll){
   filtered = entries.filter(accept);
   if(focusId !== null && !filtered.some(e => e.id === focusId)) setFocus(null);
   anchorIdx = null;
-  if(!keepScroll && settings.follow !== false && $("follow").checked) stickBottom = true;
+  if($("follow").checked) stickBottom = true;
   scheduleRender(); updateCounts();
 }
 function recount(){
@@ -2022,7 +2027,7 @@ function recount(){
 function addLines(lines, baseSid){
   const vp = $("vp");
   const atBottom = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - ROW_H * 2;
-  let launched = false, k = 0;
+  let launched = false, k = 0, added = 0;
   for(const raw of lines){
     const e = parseLine(raw);
     if(learn(e)) launched = true;
@@ -2035,20 +2040,22 @@ function addLines(lines, baseSid){
     detectIssue(e);
     lvlCount[e.lvl] = (lvlCount[e.lvl]||0) + 1;
     catCount[e.cat] = (catCount[e.cat]||0) + 1;
-    if(accept(e)) filtered.push(e);
+    if(accept(e)){ filtered.push(e); added++; }
   }
   if(entries.length > MAX_LINES){
     entries = entries.slice(entries.length - Math.floor(MAX_LINES * 0.9));
     pruneMarks(); recount(); rebuild(true);
   } else if(launched) rebuild(true);   // a newly watched app may have logged before it was launched
-  if($("follow").checked && (atBottom || stickBottom)) stickBottom = true;
+  if($("follow").checked) stickBottom = true;
+  else newWhileOff += added;
   $("empty").style.display = entries.length ? "none" : "";
   scheduleRender(); scheduleCounts();
   if(drawerDirty){ updateMarkCounts(); renderDrawer(); }
 }
 
 // ------------------------------------------------------------------ rendering
-let renderQueued = false, stickBottom = false;
+let renderQueued = false, stickBottom = false, newWhileOff = 0, quietUntil = 0;
+const quietScroll = () => { quietUntil = performance.now() + 300; };   // our own scrolling, not the user's
 function scheduleRender(){ if(!renderQueued){ renderQueued = true; requestAnimationFrame(render); } }
 function esc(s){ return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 let hlRx = null;
@@ -2060,7 +2067,7 @@ function render(){
   renderQueued = false;
   const vp = $("vp");
   $("spacer").style.height = (filtered.length * ROW_H) + "px";
-  if(stickBottom){ vp.scrollTop = vp.scrollHeight; stickBottom = false; }
+  if(stickBottom){ quietScroll(); vp.scrollTop = vp.scrollHeight; stickBottom = false; }
   const top = vp.scrollTop, h = vp.clientHeight;
   const start = Math.max(0, Math.floor(top / ROW_H) - OVERSCAN);
   const end = Math.min(filtered.length, Math.ceil((top + h) / ROW_H) + OVERSCAN);
@@ -2073,6 +2080,9 @@ function render(){
       `<div class="lv">${e.lvl}</div><div class="tg2" style="--h:${tagHue(e.tag)}" title="${esc(e.tag)}">${esc(e.tag)}</div>` +
       `<div class="m">${highlight(e.msg)}</div></div>`;
   }
+  const following = $("follow").checked;
+  $("jumpLatest").hidden = following || !filtered.length;
+  $("jumpCount").textContent = !following && newWhileOff ? `${fmt(newWhileOff)} new` : "";
   const rows = $("rows");
   rows.style.transform = `translateY(${start * ROW_H}px)`;
   rows.innerHTML = html;
@@ -2150,13 +2160,33 @@ $("rows").addEventListener("click", ev => {
   } else { anchorIdx = i; }
   setFocus(e.id); scheduleRender(); updateCounts();
 });
-$("vp").addEventListener("scroll", () => {
+// Auto-scroll only reacts to the user's own scrolling (wheel, scrollbar, Page Up/Down):
+// our jumps to the end, size changes and new lines never turn it off or on.
+let userScrollUntil = 0, draggingBar = false;
+const userScroll = () => { userScrollUntil = performance.now() + 500; };
+$("vp").addEventListener("wheel", ev => {
+  userScroll();
   const vp = $("vp");
-  const atBottom = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - ROW_H * 2;
-  if(!atBottom && $("follow").checked && !stickBottom) $("follow").checked = false;
+  if(ev.deltaY < 0 && $("follow").checked && vp.scrollHeight > vp.clientHeight){ $("follow").checked = false; scheduleRender(); }
+}, {passive: true});
+$("vp").addEventListener("pointerdown", ev => {
+  const vp = $("vp");
+  if(ev.offsetX >= vp.clientWidth || ev.offsetY >= vp.clientHeight) draggingBar = true;   // on the scrollbar
+});
+window.addEventListener("pointerup", () => { if(draggingBar){ draggingBar = false; userScroll(); } });
+$("vp").addEventListener("keydown", ev => { if(ev.key === "PageUp" || ev.key === "PageDown") userScroll(); });
+$("vp").addEventListener("scroll", () => {
+  if(draggingBar || performance.now() < userScrollUntil){
+    const vp = $("vp");
+    const atBottom = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - ROW_H * 2;
+    if(!atBottom && $("follow").checked) $("follow").checked = false;
+    else if(atBottom && !$("follow").checked && filtered.length){ $("follow").checked = true; newWhileOff = 0; }   // scrolled back to the end
+  }
   scheduleRender();
 });
-$("follow").addEventListener("change", ev => { if(ev.target.checked){ stickBottom = true; scheduleRender(); } });
+function goLatest(){ $("follow").checked = true; newWhileOff = 0; stickBottom = true; scheduleRender(); }
+$("follow").addEventListener("change", ev => { if(ev.target.checked) goLatest(); });
+$("jumpLatest").onclick = goLatest;
 window.addEventListener("resize", scheduleRender);
 
 document.addEventListener("keydown", ev => {
@@ -2168,6 +2198,8 @@ document.addEventListener("keydown", ev => {
   else if(ev.key === "F8"){ ev.preventDefault(); stepMarks("issues", ev.shiftKey ? -1 : 1); }
   else if((ev.key === "b" || ev.key === "B") && !mod && !ev.altKey && focusId !== null){ ev.preventDefault(); toggleBookmark(focusId); }
   else if(ev.key === "Escape"){ $("selNone").click(); }
+  else if(ev.key === "End" && !mod){ ev.preventDefault(); goLatest(); }
+  else if(ev.key === "Home" && !mod){ ev.preventDefault(); $("follow").checked = false; quietScroll(); $("vp").scrollTop = 0; scheduleRender(); }
   else if(mod && ev.key.toLowerCase() === "c" && !window.getSelection().toString()){
     const list = selected.size ? entries.filter(e => selected.has(e.id)) : entries.filter(e => e.id === focusId);
     if(list.length){ copy(list.map(e => e.raw).join("\n")); toast(`Copied ${fmt(list.length)} line${list.length>1?"s":""}`); }
@@ -2181,6 +2213,7 @@ document.addEventListener("keydown", ev => {
     else anchorIdx = i;
     setFocus(filtered[i].id);
     const vp = $("vp"), y = i * ROW_H;
+    quietScroll();
     if(y < vp.scrollTop) vp.scrollTop = y;
     else if(y + ROW_H > vp.scrollTop + vp.clientHeight) vp.scrollTop = y + ROW_H - vp.clientHeight;
     $("follow").checked = false;
@@ -2213,7 +2246,7 @@ function scrollToEntry(id, frac){
   const i = filtered.findIndex(e => e.id === id);
   if(i < 0) return false;
   const vp = $("vp");
-  $("follow").checked = false; stickBottom = false;
+  $("follow").checked = false; stickBottom = false; quietScroll();
   $("spacer").style.height = (filtered.length * ROW_H) + "px"; // size the list before scrolling into it
   vp.scrollTop = Math.max(0, i * ROW_H - vp.clientHeight * frac);
   anchorIdx = i;
@@ -2876,7 +2909,9 @@ function applyAppearance(){
   $("fsUp").disabled = $("fsUpQ").disabled = fs >= FONT_STEPS[FONT_STEPS.length - 1];
   document.documentElement.style.setProperty("--row-h", ROW_H + "px");
   $("spacer").style.height = (filtered.length * ROW_H) + "px";
-  vp.scrollTop = firstVisible * ROW_H;   // keep the same lines in view when the row height changes
+  quietScroll();
+  if($("follow").checked) stickBottom = true;
+  else vp.scrollTop = firstVisible * ROW_H;   // keep the same lines in view when the row height changes
   $("themes").querySelectorAll(".th").forEach(b => b.setAttribute("aria-checked", b.dataset.t === settings.theme));
   $("density").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.d === settings.density));
   $("optTags").checked = settings.colorTags; $("optTint").checked = settings.tintRows; $("optZebra").checked = settings.zebra;
@@ -2906,7 +2941,11 @@ function fitColumns(){
   sec.classList.toggle("nopid", w < 900 * fs);
   sec.classList.toggle("notime", w < 600 * fs);
 }
-new ResizeObserver(fitColumns).observe($("vp"));
+new ResizeObserver(() => {
+  fitColumns(); quietScroll();
+  if($("follow").checked) stickBottom = true;
+  scheduleRender();
+}).observe($("vp"));
 function applySide(){
   $("main").classList.toggle("noside", settings.sideHidden);
   $("sideBtn").textContent = settings.sideHidden ? "Show filters" : "Hide filters";
