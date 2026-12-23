@@ -40,6 +40,22 @@ USAR EL VISOR POR WI-FI
   conectarlo otra vez por cable y repetir el paso 1. El PC y el visor deben
   estar en la misma red.
 
+INTENTOS Y MOMENTOS MARCADOS
+  - "Nuevo intento" (o la tecla N) marca dónde empieza cada prueba. En la pestaña
+    "Intentos" puedes ver uno por separado, marcarlo como OK o Fallido y ver qué
+    errores aparecen solo en los fallidos.
+  - Si grabas la pantalla en el visor, la grabación es un intento: abarca justo
+    lo que se ve en el vídeo, de principio a fin.
+  - Con el visor puesto, haz una captura de pantalla con el mando: queda marcada
+    en el log, en su momento exacto y con la imagen.
+  - Tu propia app también puede marcar un momento escribiendo en el log una línea
+    que empiece por QA_MARK, por ejemplo: Debug.Log("QA_MARK puerta atascada");
+
+BUSCAR Y MENÚ
+  - Ctrl+F busca en el log sin ocultar nada: Intro y Mayús+Intro pasan de un
+    resultado a otro. El buscador del panel izquierdo, en cambio, filtra.
+  - Clic derecho en una línea para copiarla, marcarla, ignorarla o ver su contexto.
+
 SESIONES GUARDADAS
   Cada captura se guarda sola en la carpeta "sessions" mientras la haces. Si
   cierras la herramienta, se cuelga o se actualiza, al volver a abrirla te

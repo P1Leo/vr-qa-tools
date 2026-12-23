@@ -39,7 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-TOOL_VERSION = "1.10"
+TOOL_VERSION = "1.13"
 ADB = None
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0  # hide console windows on Windows
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -277,6 +277,43 @@ def prune_sessions():
                     os.remove(os.path.join(SESSIONS_DIR, meta["name"] + ext))
                 except OSError:
                     pass
+            shutil.rmtree(os.path.join(SESSIONS_DIR, meta["name"] + ".shots"), ignore_errors=True)
+
+
+# Attempts and marked moments are stored as lines of the session, written like logcat's own
+# separators, so they survive restarts and travel inside the exported .log
+NOTE = "--------- VR Log Inspector: "
+ATTEMPT_RE = re.compile(r"^--------- VR Log Inspector: attempt (\d+) started")
+
+# Screenshots taken with the controller mark a moment. Pico saves them in Pictures/Screenshots as
+# Screenshot_<app>_2026.12.23-12.48.02.008_071.jpeg; Quest in Oculus/Screenshots as <app>-20261223-124802.jpg
+SHOT_DIRS = ("/sdcard/Pictures/Screenshots", "/sdcard/Oculus/Screenshots")
+SHOT_EXT = (".jpeg", ".jpg", ".png")
+# Screen recordings delimit an attempt. The file exists and grows while recording, and its name has the
+# start time: Movies/ScreenRecording/ScreenRecording_2026.12.23-13.02.54.mp4 on Pico
+VIDEO_DIRS = ("/sdcard/Movies/ScreenRecording", "/sdcard/Oculus/VideoShots")
+VIDEO_STILL = 3          # checks in a row without growing before a recording counts as finished
+SHOT_TIME = re.compile(r"(20\d\d)\.?(\d\d)\.?(\d\d)-(\d\d)\.?(\d\d)\.?(\d\d)(?:\.(\d{3}))?")
+SHOT_APP = re.compile(r"^(?:Screenshot_)?([A-Za-z]\w*(?:\.\w+)+?)[_-]20\d\d")
+
+
+def shot_details(path, mtime):
+    """When and in which app a screenshot was taken: from its name, or from the file's date.
+    Both use the headset's clock, the same one as the log."""
+    name = path.rsplit("/", 1)[-1]
+    m = SHOT_TIME.search(name) or re.match(r"(\d{4})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(?:\.(\d{3}))?", mtime)
+    app = SHOT_APP.match(name)
+    when = "%s-%s %s:%s:%s.%s" % (m.group(2), m.group(3), m.group(4), m.group(5), m.group(6), m.group(7) or "000") if m else ""
+    return when, app.group(1) if app else ""
+
+
+def image_complete(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return False
+    return data.rstrip(b"\0")[-2:] == b"\xff\xd9" or b"IEND" in data[-16:]
 
 
 class LineBuffer:
@@ -395,6 +432,19 @@ class LineBuffer:
             out = list(itertools.islice(self.lines, start, start + limit))
             nxt = cursor + len(out)
             return out, nxt, nxt < self.next, self.epoch, self.session
+
+    def attempt_of(self, video):
+        with self.lock:
+            for line in self.lines:
+                m = ATTEMPT_RE.match(line)
+                if m and f'"video": "{video}"' in line:
+                    return int(m.group(1))
+        return 0
+
+    def next_attempt(self):
+        with self.lock:
+            nums = [int(m.group(1)) for m in map(ATTEMPT_RE.match, self.lines) if m]
+        return max(nums, default=0) + 1
 
     def clear(self):
         self.close_session()        # the file stays on disk; a new capture starts a new session
@@ -619,6 +669,85 @@ class Capture:
         self.procs_ver = 0
         self.buffers = ""
         self.reconnecting = False
+        self.marks = True    # a screenshot taken in the headset marks a moment
+        self.recs = True     # a screen recording made in the headset is an attempt
+
+    def _watch_shots(self, gen):
+        """Every 2 s, look in the headset for new screenshots (marked moments) and screen recordings (attempts)."""
+        seen, tries, videos = None, {}, None
+        globs = " ".join(d + "/*" for d in SHOT_DIRS + VIDEO_DIRS)
+        while True:
+            with self.lock:
+                if gen != self.gen:
+                    return
+                serial, on = self.serial, self.marks
+            pre = ["-s", serial] if serial else []
+            ok, out = run_adb(pre + ["shell", f"stat -c '%y|%s|%n' {globs} 2>/dev/null; echo SHOTS_END"], 10)
+            if "SHOTS_END" in out:              # otherwise the headset didn't answer: try again later
+                found, vids = {}, {}
+                for line in out.splitlines():
+                    parts = line.strip().split("|", 2)
+                    if len(parts) < 3:
+                        continue
+                    mtime, size, path = parts
+                    if path.lower().endswith(SHOT_EXT):
+                        found[path] = mtime
+                    elif path.lower().endswith(".mp4") and size.isdigit():
+                        vids[path] = (int(size), mtime)
+                videos = self._track_videos(videos, vids)
+                if seen is None:
+                    seen = set(found)           # what was there before the capture doesn't count
+                for path in sorted(set(found) - seen):
+                    if not on:
+                        seen.add(path)
+                        continue
+                    if self._add_shot(pre, path, found[path], last_try=tries.get(path, 0) >= 3):
+                        seen.add(path)
+                    else:
+                        tries[path] = tries.get(path, 0) + 1
+            time.sleep(2)
+
+    def _track_videos(self, known, vids):
+        """known: path -> {size, still, n}; n is the attempt of a recording being followed."""
+        if known is None:                       # recordings from before the capture; one still growing counts
+            return {p: {"size": size, "still": 0, "n": 0, "old": True} for p, (size, _) in vids.items()}
+        for path, (size, mtime) in vids.items():
+            v = known.setdefault(path, {"size": -1, "still": 0, "n": 0, "old": False})
+            if size > v["size"]:
+                if not v["n"] and self.recs:
+                    v["n"] = self.buf.attempt_of(path.rsplit("/", 1)[-1])
+                if not v["n"] and self.recs:
+                    v["n"] = self.buf.next_attempt()
+                    self.buf.add(f"{NOTE}attempt {v['n']} started " + json.dumps(
+                        {"t": shot_details(path, mtime)[0], "video": path.rsplit("/", 1)[-1]}))
+                elif v["still"] >= VIDEO_STILL and v["n"]:
+                    self.buf.add(f"{NOTE}attempt {v['n']} resumed")
+                v["size"], v["still"] = size, 0
+            elif v["n"] and v["still"] < VIDEO_STILL:
+                v["still"] += 1
+                if v["still"] == VIDEO_STILL:   # finished: the last time the file was written
+                    self.buf.add(f"{NOTE}attempt {v['n']} ended " + json.dumps({"t": shot_details("", mtime)[0]}))
+        return known
+
+    def _add_shot(self, pre, path, mtime, last_try):
+        when, app = shot_details(path, mtime)
+        name = re.sub(r"[^\w.-]+", "_", path.rsplit("/", 1)[-1])
+        shot = ""
+        if self.buf.session and SESSIONS_DIR:
+            folder = os.path.join(SESSIONS_DIR, self.buf.session + ".shots")
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError:
+                folder = ""
+            if folder:
+                target = os.path.join(folder, name)
+                run_adb(pre + ["pull", path, target], 30)
+                if image_complete(target):
+                    shot = name
+                elif not last_try:              # still being written in the headset
+                    return False
+        self.buf.add(NOTE + "moment " + json.dumps({"t": when, "app": app, "shot": shot}))
+        return True
 
     def start(self, serial, clear_first, buffers, resume_from=""):
         self.stop(silent=True)
@@ -641,6 +770,7 @@ class Capture:
             self.serial, self.buffers = serial, buffers
             self.reconnecting = False
         threading.Thread(target=self._track_procs, args=(serial, gen), daemon=True).start()
+        threading.Thread(target=self._watch_shots, args=(gen,), daemon=True).start()
         if serial and device_state(serial) != "device":
             threading.Thread(target=self._reconnect, args=(gen, True), daemon=True).start()
             return True
@@ -1137,7 +1267,16 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         q = parse_qs(url.query)
         if url.path == "/":
-            return self._send(200, PAGE.replace("__VERSION__", TOOL_VERSION), "text/html")
+            return self._send(200, PAGE_SERVED, "text/html")
+        if url.path == "/shot":
+            sess, name = q.get("session", [""])[0], q.get("name", [""])[0]
+            if SESSIONS_DIR and re.fullmatch(r"[\w.-]+", sess) and re.fullmatch(r"[\w.-]+", name) and name.lower().endswith(SHOT_EXT):
+                try:
+                    with open(os.path.join(SESSIONS_DIR, sess + ".shots", name), "rb") as f:
+                        return self._send(200, f.read(), "image/png" if name.lower().endswith(".png") else "image/jpeg")
+                except OSError:
+                    pass
+            return self._send(404, "not found", "text/plain")
         if url.path == "/api/devices":
             return self._json(list_devices())
         if url.path == "/api/adb":
@@ -1181,6 +1320,20 @@ class Handler(BaseHTTPRequestHandler):
             if ADB_STATE["state"] != "ok":
                 start_adb_download()
             return self._json(dict(ADB_STATE, page=PLATFORM_TOOLS_PAGE))
+        if path == "/api/attempt":
+            if not BUF.session and not CAP.status()["running"]:
+                return self._json({"ok": False, "error": "Start a capture first."})
+            n = BUF.next_attempt()
+            BUF.add(f"{NOTE}attempt {n} started at {time.strftime('%H:%M:%S')}")
+            return self._json({"ok": True, "n": n})
+        if path == "/api/attempt/result":
+            result = body.get("result")
+            if result in ("ok", "failed", "none") and str(body.get("n", "")).isdigit():
+                BUF.add(f"{NOTE}attempt {int(body['n'])} result: {result}")
+            return self._json({"ok": True})
+        if path == "/api/marks":
+            CAP.marks, CAP.recs = bool(body.get("on")), bool(body.get("rec", True))
+            return self._json({"ok": True})
         if path == "/api/stop":
             CAP.stop()
             return self._json({"ok": True, "status": CAP.status()})
@@ -1306,7 +1459,7 @@ PAGE = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<script>/* apply the saved theme before the first paint */try{var c=JSON.parse(localStorage.getItem("vrloginspector.v1")||"{}"),t=c.theme||"graphite";if(!c.themeVer&&t==="ludus")t="graphite";if(t==="system")t=matchMedia("(prefers-color-scheme: light)").matches?"graphite-light":"graphite";document.documentElement.dataset.theme=t;if(c.fontScale)document.documentElement.style.setProperty("--fs",c.fontScale);}catch(e){}</script>
+<script>/* apply the saved theme before the first paint */try{var c=JSON.parse(localStorage.getItem("vrloginspector.v1")||"{}"),t=c.theme||"graphite";if(!c.themeVer&&t==="ludus")t="graphite";if(t==="system")t=matchMedia("(prefers-color-scheme: light)").matches?"graphite-light":"graphite";document.documentElement.dataset.theme=t;if(c.fontScale)document.documentElement.style.setProperty("--fs",c.fontScale);var l=c.lang||"auto";if(l==="auto")l=(navigator.language||"en").toLowerCase().indexOf("es")===0?"es":"en";document.documentElement.lang=l;if(l!=="en"){document.documentElement.classList.add("i18n-pending");setTimeout(function(){document.documentElement.classList.remove("i18n-pending")},1500);}}catch(e){}</script>
 <title>VR Log Inspector</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
@@ -1385,6 +1538,7 @@ html[data-theme="ludus"]{
   color-scheme: dark;
 }
 *{box-sizing:border-box}
+html.i18n-pending body{visibility:hidden}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--text);font:calc(13px * var(--fs))/1.4 var(--ui);display:grid;
   grid-template-rows:auto 1fr;overflow:hidden}
@@ -1442,21 +1596,55 @@ details input{width:100%;font-family:var(--mono);font-size:calc(12px * var(--fs)
 .drop.over{border-color:var(--accent);color:var(--text)}
 
 /* log pane */
-section.logs{display:grid;grid-template-rows:auto auto 1fr auto;grid-template-columns:minmax(0,1fr);min-width:0;min-height:0}
+section.logs{display:grid;grid-template-rows:auto auto auto 1fr auto;grid-template-columns:minmax(0,1fr);min-width:0;min-height:0}
 main.noside{grid-template-columns:minmax(0,1fr)}
 section.logs > .toolbar{grid-row:1;grid-column:1}
-section.logs > .cols{grid-row:2;grid-column:1}
-section.logs > .viewport{grid-row:3;grid-column:1}
-section.logs > .detail{grid-row:4;grid-column:1}
-.jumpl{grid-row:3;grid-column:1;justify-self:center;align-self:end;margin-bottom:14px;z-index:3;border-radius:999px;
+section.logs > .graph{grid-row:2;grid-column:1}
+section.logs > .cols{grid-row:3;grid-column:1}
+section.logs > .viewport{grid-row:4;grid-column:1}
+section.logs > .detail{grid-row:5;grid-column:1}
+.graph{height:58px;border-bottom:1px solid var(--line);background:var(--bg);cursor:crosshair;touch-action:none}
+.graph[hidden]{display:none}
+.graph canvas{display:block;width:100%;height:100%}
+.row .tw{display:inline-block;margin-right:8px;padding:0 6px;border-radius:4px;background:var(--panel-2);border:1px solid var(--line);color:var(--muted);cursor:pointer;font-size:calc(11px * var(--fs))}
+.row .tw:hover{border-color:var(--accent);color:var(--accent)}
+.row.kid .m{padding-left:26px}
+.viewport .row.mark{display:flex;align-items:center;gap:10px;padding:0 10px;background:color-mix(in srgb, var(--accent) 16%, var(--bg));box-shadow:inset 4px 0 0 var(--accent);font-family:var(--ui);font-weight:600;color:var(--text)}
+.viewport .row.mark.focus{box-shadow:inset 4px 0 0 var(--accent), inset 0 0 0 1px var(--accent)}
+.viewport .row.mark.failed{box-shadow:inset 4px 0 0 var(--l-e)}
+.viewport .row.qam{background:color-mix(in srgb, var(--accent) 16%, var(--bg))}
+.findbar{grid-row:4;grid-column:1;justify-self:end;align-self:start;z-index:5;display:flex;align-items:center;gap:6px;margin:8px 20px 0 0;padding:6px 8px;
+  background:var(--panel);border:1px solid var(--accent);border-radius:10px;box-shadow:0 8px 22px rgba(0,0,0,.35)}
+.findbar[hidden]{display:none}
+.findbar input{width:calc(210px * var(--fs))}
+.findbar input.bad{border-color:var(--l-e)}
+.findbar span{color:var(--muted);font-size:calc(12px * var(--fs));min-width:calc(62px * var(--fs));text-align:center;font-variant-numeric:tabular-nums}
+.viewport .row.hit{box-shadow:inset 0 0 0 2px var(--l-w)}
+.ctx{position:fixed;z-index:60;min-width:230px;padding:5px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 12px 32px rgba(0,0,0,.45);font-size:calc(13px * var(--fs))}
+.ctx[hidden]{display:none}
+.ctx button{display:flex;justify-content:space-between;gap:18px;width:100%;text-align:left;border:0;background:none;padding:6px 10px;border-radius:6px}
+.ctx button:hover,.ctx button:focus{background:var(--panel-2);outline:none;color:var(--accent)}
+.ctx kbd{color:var(--muted);font:inherit;font-size:calc(11.5px * var(--fs))}
+.ctx hr{border:0;border-top:1px solid var(--line);margin:4px 6px}
+.swatch{display:inline-block;width:10px;height:10px;border-radius:2px;flex:none}
+.res{font-size:calc(11px * var(--fs));font-weight:600;padding:0 7px;border-radius:5px;border:1px solid currentColor}
+.res.ok{color:var(--ok)} .res.failed{color:var(--l-e)}
+.it .acts{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.it .acts button{padding:2px 9px;font-size:calc(12px * var(--fs))}
+.it .acts button[aria-pressed="true"]{border-color:var(--accent);color:var(--accent)}
+.it img{display:block;width:100%;max-height:180px;object-fit:cover;border-radius:6px;margin-top:6px}
+#dShot{display:block;max-height:130px;max-width:100%;margin:8px 10px 0;border-radius:6px;object-fit:contain;align-self:flex-start;cursor:zoom-in}
+#dShot[hidden]{display:none}
+.dh4{font-weight:600;margin:12px 4px 6px}
+.jumpl{grid-row:4;grid-column:1;justify-self:center;align-self:end;margin-bottom:14px;z-index:3;border-radius:999px;
   background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600;padding:6px 16px;box-shadow:0 6px 18px rgba(0,0,0,.35)}
 .jumpl[hidden]{display:none}
 .jumpl span{font-weight:400;margin-left:6px}
 /* issues + bookmarks drawer: shares rows 2-3 of the log pane, on the right */
-.drawer{grid-row:2 / 4;grid-column:1;justify-self:end;align-self:stretch;width:min(calc(400px * var(--fs)), 65%);z-index:4;
+.drawer{grid-row:3 / 5;grid-column:1;justify-self:end;align-self:stretch;width:min(calc(400px * var(--fs)), 65%);z-index:4;
   background:var(--panel);border-left:1px solid var(--line);box-shadow:-10px 0 24px rgba(0,0,0,.25);display:flex;flex-direction:column;min-height:0}
 .drawer[hidden]{display:none}
-.drawer .dh{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line)}
+.drawer .dh{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line)}
 .drawer .tabs{display:flex;gap:4px;margin-right:auto}
 .drawer .tabs button[aria-selected="true"]{border-color:var(--accent);color:var(--accent)}
 .drawer .dn{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:8px 10px;border-bottom:1px solid var(--line);color:var(--muted)}
@@ -1647,6 +1835,12 @@ mark{background:color-mix(in srgb, var(--accent) 35%, transparent);color:inherit
     <label class="chk"><input type="checkbox" id="optTags"> Give each tag its own colour</label>
     <label class="chk"><input type="checkbox" id="optTint"> Highlight warning and error rows</label>
     <label class="chk"><input type="checkbox" id="optZebra"> Alternate row shading</label>
+    <label class="chk"><input type="checkbox" id="optCollapse"> Collapse multi-line messages</label>
+    <label class="chk"><input type="checkbox" id="optGraph"> Show the activity graph</label>
+    <h4>Language</h4>
+    <div class="seg" id="langSeg">
+      <button data-lang="auto" aria-pressed="false">Automatic</button><button data-lang="en" aria-pressed="false">English</button><button data-lang="es" aria-pressed="false">Español</button>
+    </div>
     <h4>Row height</h4>
     <div class="seg" id="density">
       <button data-d="compact" aria-pressed="false">Compact</button><button data-d="normal" aria-pressed="false">Normal</button><button data-d="comfy" aria-pressed="false">Roomy</button>
@@ -1764,20 +1958,29 @@ mark{background:color-mix(in srgb, var(--accent) 35%, transparent);color:inherit
     <button id="export" class="primary">Export</button>
     <button id="bugBtn" title="Copy a summary for a bug report: device, app versions, issues found and bookmarked lines">Copy bug summary</button>
     <label class="chk" title="Keep the newest line in view. It turns off when you scroll up or jump to a line; press End or the Latest button to turn it back on."><input type="checkbox" id="follow" checked> Auto-scroll</label>
+    <button id="attNew" title="Mark where a new try starts, to look at each one separately (N)">New attempt</button>
+    <select id="attSel" title="Which attempt to look at" hidden></select>
     <button id="clearLogs" class="danger" title="Clear the lines in this viewer">Clear</button>
     <button id="sideBtn" aria-controls="side" aria-expanded="true" title="Show or hide the filter panel">Hide filters</button>
     <button id="issuesBtn" aria-controls="drawer" title="Crashes, ANRs, exceptions and other problems found in the log (F8 next, Shift+F8 previous)">Issues<span class="badge" id="issuesCnt">0</span></button>
     <button id="bmBtn" aria-controls="drawer" title="Lines you bookmarked (B to bookmark, F2 next, Shift+F2 previous)">Bookmarks<span class="badge" id="bmCnt">0</span></button>
   </div>
+  <div class="graph" id="graph" hidden><canvas id="graphCv" aria-label="Messages over time"></canvas></div>
   <div class="cols" aria-hidden="true">
     <div></div><div></div><div class="t">Time</div><div class="p">PID / TID</div><div>L</div><div>Tag</div><div>Message</div>
   </div>
   <button class="jumpl" id="jumpLatest" hidden title="Go to the newest line and turn auto-scroll back on (End)">↓ Latest<span id="jumpCount"></span></button>
+  <div class="findbar" id="findBar" role="search" hidden>
+    <input id="findIn" type="text" placeholder="Find in the log" aria-label="Find in the log" autocomplete="off" spellcheck="false">
+    <span id="findCnt" aria-live="polite"></span>
+    <button id="findPrev" title="Previous match (Shift+Enter)">↑</button><button id="findNext" title="Next match (Enter)">↓</button><button id="findClose" title="Close (Esc)">✕</button>
+  </div>
   <aside class="drawer" id="drawer" hidden aria-label="Issues and bookmarks">
     <div class="dh">
       <div class="tabs" role="tablist">
         <button role="tab" id="tabIssues" aria-selected="true">Issues</button>
         <button role="tab" id="tabBm" aria-selected="false">Bookmarks</button>
+        <button role="tab" id="tabAtt" aria-selected="false" title="Your tries, and what fails only in the failed ones">Attempts</button>
         <button role="tab" id="tabNoise" aria-selected="false" title="The messages that repeat the most">Noise</button>
       </div>
       <button id="dwPrev" title="Previous (Shift+F8 / Shift+F2)">↑</button>
@@ -1802,15 +2005,87 @@ mark{background:color-mix(in srgb, var(--accent) 35%, transparent);color:inherit
       <button id="dIgnoreText">Ignore similar text…</button>
       <button id="dClose" title="Close">✕</button>
     </div>
+    <img id="dShot" alt="Screenshot of the marked moment" hidden>
     <pre id="dMsg"></pre>
   </div>
 </section>
 </main>
+<div class="ctx" id="ctx" role="menu" hidden></div>
 <div class="toast" id="toast"></div>
 
+<script>__I18N_ES__</script>
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
+// ------------------------------------------------------------------ language
+// The interface is written in English; other languages are applied on top by translating
+// every interface text when it appears. The log itself, messages and user input are never touched.
+const LANG = document.documentElement.lang === "es" ? "es" : "en";
+const DICT = {es: typeof ES_TEXT !== "undefined" ? ES_TEXT : {}}[LANG] || null;
+const TEMPLATES = [];
+if(DICT){
+  for(const k of Object.keys(DICT)){
+    if(!/\{\d\}/.test(k)) continue;
+    const rx = new RegExp("^" + k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\\\{(\d)\\\}/g, "(.+?)") + "$");
+    TEMPLATES.push([rx, DICT[k], [...k.matchAll(/\{(\d)\}/g)].map(m => +m[1]), k.length]);
+  }
+  TEMPLATES.sort((a, b) => b[3] - a[3]);      // the most specific (longest) template wins
+}
+function trOne(s){
+  if(Object.prototype.hasOwnProperty.call(DICT, s)) return DICT[s];
+  for(const [rx, target, order] of TEMPLATES){
+    const m = rx.exec(s);
+    if(m){
+      let out = target;
+      order.forEach((n, i) => { out = out.split("{" + n + "}").join(trOne(m[i + 1]) ?? m[i + 1]); });
+      return out;
+    }
+  }
+  return null;
+}
+function tr(s){
+  if(!DICT || !s) return s;
+  const lead = s.match(/^\s*/)[0], trail = s.match(/\s*$/)[0], core = s.trim();
+  if(!core) return s;
+  let out = trOne(core);
+  if(out === null){
+    // messages built from several sentences: translate them one by one
+    const parts = core.split(/(?<=[.!?…])\s+(?=[A-Z"¿¡])/);
+    if(parts.length > 1){
+      const done = parts.map(p => trOne(p));
+      if(done.some(x => x !== null)) out = done.map((x, i) => x === null ? parts[i] : x).join(" ");
+    }
+  }
+  return out === null ? s : lead + out + trail;
+}
+const RAW = "#rows, #dMsg, .ttl, .sub, #chips span[data-i], #appChips span[data-i], code, input, textarea, script, style, [data-raw]";
+function trNode(n){
+  if(n.nodeType === 3){
+    const el = n.parentElement;
+    if(!el || el.closest(RAW)) return;
+    const t = tr(n.nodeValue);
+    if(t !== n.nodeValue) n.nodeValue = t;
+  } else if(n.nodeType === 1){
+    if(n.matches(RAW) && n.tagName !== "INPUT" && n.tagName !== "TEXTAREA") return;
+    for(const a of ["title", "placeholder", "aria-label", "alt"]){
+      const v = n.getAttribute(a);
+      if(v){ const t = tr(v); if(t !== v) n.setAttribute(a, t); }
+    }
+    if(n.matches(RAW)) return;
+    for(const c of n.childNodes) trNode(c);
+  }
+}
+if(DICT){
+  new MutationObserver(muts => {
+    for(const m of muts){
+      if(m.type === "characterData") trNode(m.target);
+      else if(m.type === "attributes") trNode(m.target);
+      else m.addedNodes.forEach(trNode);
+    }
+  }).observe(document.documentElement, {subtree: true, childList: true, characterData: true,
+                                        attributes: true, attributeFilter: ["title", "placeholder", "aria-label", "alt"]});
+}
+
 let ROW_H = 22;
 const OVERSCAN = 20, MAX_LINES = 400000;
 const LEVELS = ["V","D","I","W","E","F"];
@@ -1830,7 +2105,8 @@ const settings = Object.assign({
   buffers: "main,system,crash", clearFirst: false, serial: "", wifi: "",
   expScope: "selected", expFmt: "log",
   apps: [], appsOn: false, appFollow: true, appMention: true,
-  theme: "graphite", colorTags: true, tintRows: true, zebra: false, density: "normal", fontScale: 1, sideHidden: false, issuesAppOnly: true, hideEmpty: true, themeVer: 2
+  theme: "graphite", colorTags: true, tintRows: true, zebra: false, density: "normal", fontScale: 1, sideHidden: false, issuesAppOnly: true, hideEmpty: true, lang: "auto", themeVer: 2,
+  collapse: true, graph: true, marks: true, recs: true
 }, STORED);
 // one-time move from the old default (Ludus) to Graphite; a theme picked later is kept
 if(!STORED.themeVer && (STORED.theme === "ludus" || STORED.theme === "ludus-light")) settings.theme = "graphite";
@@ -1850,6 +2126,9 @@ const pidName = new Map();          // pid -> process name (kept after the proce
 let alive = new Set(), pver = -1;   // pids running in the latest snapshot
 const uidPkg = new Map();           // app uid -> package, to follow launches
 let watchedSet = new Set(), mentionRx = null;
+let attempts = new Map(), curAtt = 0, attFilter = null;   // n -> {n, result, t, id, lines, issues}; null = every attempt
+const expanded = new Set();         // ids of multi-line messages opened by hand
+let collapsedCount = 0, noiseRange = null;
 
 // ------------------------------------------------------------------ parsing
 const RE_THREADTIME = /^((?:\d{4}-)?\d\d-\d\d)\s+(\d\d:\d\d:\d\d\.\d+)\s+(\d+)\s+(\d+)\s+([VDIWEFAS])\s+(.*?)\s*: ?(.*)$/;
@@ -1864,18 +2143,47 @@ function categorize(tag){
   catCache.set(tag, c);
   return c;
 }
+// Lines the tool writes itself: where attempts start, their result, and marked moments
+const NOTE = "--------- VR Log Inspector: ";
+function parseNote(e, text){
+  let m;
+  const timed = j => { const w = /^(\d\d-\d\d) ([\d:.]+)$/.exec(j.t || ""); if(w){ e.d = w[1]; e.t = w[2]; } };
+  if((m = /^attempt (\d+) (started|ended) (\{.*\})$/.exec(text))){            // delimited by a screen recording
+    try { const j = JSON.parse(m[3]); e.meta = m[2] === "started" ? "attempt" : "end"; e.att = +m[1]; e.video = j.video || ""; e.lvl = "I"; timed(j); e.at = e.t.slice(0, 8); } catch {}
+  }
+  else if((m = /^attempt (\d+) resumed/.exec(text))){ e.meta = "resume"; e.att = +m[1]; }
+  else if((m = /^attempt (\d+) started(?: at ([\d:]+))?/.exec(text))){ e.meta = "attempt"; e.att = +m[1]; e.at = m[2] || ""; e.lvl = "I"; }
+  else if((m = /^attempt (\d+) result: (\w+)/.exec(text))){ e.meta = "result"; e.att = +m[1]; e.result = m[2]; }
+  else if(text.startsWith("moment ")){
+    try {
+      const j = JSON.parse(text.slice(7));
+      e.meta = "moment"; e.app = j.app || ""; e.shot = j.shot || ""; e.lvl = "I";
+      timed(j);
+    } catch {}
+  }
+}
+// seconds on one line (month and day included), only used to order and to draw the graph
+function secOf(d, t){
+  const D = d.slice(-5);
+  return ((+D.slice(0, 2)) * 31 + (+D.slice(3))) * 86400 + (+t.slice(0, 2)) * 3600 + (+t.slice(3, 5)) * 60 + (+t.slice(6, 8));
+}
 function parseLine(raw){
   const cont = raw.charCodeAt(0) === 30;   // continuation line of a multi-line message (see the server)
   if(cont) raw = raw.slice(1);
   let m = RE_THREADTIME.exec(raw), e;
   if(m) e = {d:m[1], t:m[2], pid:m[3], tid:m[4], lvl:m[5], tag:m[6].trim(), msg:m[7]};
   else if((m = RE_BRIEF.exec(raw))) e = {d:"", t:"", pid:m[3], tid:"", lvl:m[1], tag:m[2].trim(), msg:m[4]};
-  else e = {d:"", t:"", pid:"", tid:"", lvl:"V", tag:"", msg:raw};
+  else {
+    e = {d:"", t:"", pid:"", tid:"", lvl:"V", tag:"", msg:raw};
+    if(raw.startsWith(NOTE)) parseNote(e, raw.slice(NOTE.length));
+  }
   if(e.lvl === "A") e.lvl = "F";
   if(e.lvl === "S") e.lvl = "V";
   e.id = seq++; e.raw = raw;
   e.head = cont && prevEntry ? (prevEntry.head || prevEntry) : null;   // first line of the same message
+  if(e.head && e.msg.trim()) e.head.kids = (e.head.kids || 0) + 1;
   prevEntry = e;
+  e.s = e.t ? secOf(e.d, e.t) : null;
   e.lc = (e.tag + " " + e.msg).toLowerCase();
   e.cat = categorize(e.tag);
   return e;
@@ -2005,14 +2313,43 @@ function passes(e){
   for(const f of searchTests) if(!f(e)) return false;
   return true;
 }
+const attOk = e => attFilter === null || e.att === attFilter;
 function accept(e){
+  if(e.meta) return e.meta !== "result" && e.meta !== "resume" && !e.gone && attOk(e) && !searchTests.length;   // marks ignore the other filters
+  if(!attOk(e)) return false;
   if(isIgnored(e)){ ignoredCount++; return false; }
-  return passes(e);
+  if(!passes(e)) return false;
+  // the rest of a multi-line message stays under its first line, unless only the rest matches
+  if(settings.collapse && e.head && !expanded.has(e.head.id) && passes(e.head) && !isIgnored(e.head)){
+    if(e.msg.trim()) collapsedCount++;
+    return false;
+  }
+  return true;
 }
+// A moment arrives a couple of seconds late, so it's placed by its own time among the lines already there
+const after = (a, b) => a.s !== b.s ? a.s > b.s : (a.t > b.t);
+const isLate = e => !!e.meta && e.s !== null;            // carries its own time: moments and recordings
+function placeByTime(list, e, skipLate){
+  let j = list.length;
+  if(e.s !== null) while(j > 0 && (list[j - 1].s === null || (skipLate && isLate(list[j - 1])) || after(list[j - 1], e))) j--;
+  return e.s !== null && j === 0 && list.length && list[0].s === null ? list.length : j;
+}
+function insertMoment(list, e){ list.splice(placeByTime(list, e), 0, e); }
+function filterAll(){
+  const out = [], late = [];
+  for(const e of entries) if(accept(e)) (isLate(e) ? late : out).push(e);
+  late.sort((a, b) => a.s - b.s || (a.t < b.t ? -1 : a.t > b.t ? 1 : 0)).forEach(e => insertMoment(out, e));
+  return out;
+}
+// where an entry sits in the log: moments go by their time, everything else by its arrival
+const orderOf = id => { const e = entryById(id); return e && e.pos !== undefined ? e.pos : id; };
 function rebuild(keepScroll){
-  ignoredCount = 0;
+  ignoredCount = 0; collapsedCount = 0;
+  filtered = filterAll();
+  scheduleFind();
+  if(drawerTab === "noise") noise = null;
   try { drawerDirty = true; updateMarkCounts(); renderDrawer(); } catch {}   // the visible issues depend on the filters
-  filtered = entries.filter(accept);
+  scheduleGraph();
   if(focusId !== null && !filtered.some(e => e.id === focusId)) setFocus(null);
   anchorIdx = null;
   if($("follow").checked) stickBottom = true;
@@ -2030,27 +2367,107 @@ function addLines(lines, baseSid){
   let launched = false, k = 0, added = 0;
   for(const raw of lines){
     const e = parseLine(raw);
+    if(baseSid === undefined) joinImported(e, entries[entries.length - 1]);
     if(learn(e)) launched = true;
+    trackAttempt(e);
+    const qa = !e.meta && /^QA_MARK\b[:\s]*(.*)$/.exec(e.msg);   // a line your own app writes to mark a moment
+    if(qa) e.qa = true;
     if(baseSid !== undefined){
       e.sid = baseSid + k;
-      if(bmStore[e.sid] !== undefined){ bookmarks.set(e.id, bmStore[e.sid]); drawerDirty = true; }
+      const saved = bmStore[e.sid];                               // null = a mark whose bookmark was removed
+      if(saved !== undefined && saved !== null){ bookmarks.set(e.id, saved); drawerDirty = true; }
+      else if(saved === undefined && (qa || e.meta === "moment")) autoMark(e, qa ? qa[1] : "");
+    } else if(qa || e.meta === "moment") autoMark(e, qa ? qa[1] : "");
+    if(e.meta === "moment"){
+      e.session = baseSid !== undefined ? session : "";
+      if(lines.length < 2000) toast(`Moment marked at ${e.t.slice(0, 8)}`);
     }
     k++;
     entries.push(e);
-    detectIssue(e);
+    if(!e.meta) detectIssue(e);
     lvlCount[e.lvl] = (lvlCount[e.lvl]||0) + 1;
     catCount[e.cat] = (catCount[e.cat]||0) + 1;
-    if(accept(e)){ filtered.push(e); added++; }
+    if(accept(e)){ if(isLate(e)) insertMoment(filtered, e); else filtered.push(e); added++; }
   }
   if(entries.length > MAX_LINES){
     entries = entries.slice(entries.length - Math.floor(MAX_LINES * 0.9));
-    pruneMarks(); recount(); rebuild(true);
-  } else if(launched) rebuild(true);   // a newly watched app may have logged before it was launched
+    pruneMarks(); assignAttempts(); recount(); rebuild(true);
+  } else if(redoAttempts){ assignAttempts(); rebuild(true); }
+  else if(launched) rebuild(true);   // a newly watched app may have logged before it was launched
   if($("follow").checked) stickBottom = true;
   else newWhileOff += added;
   $("empty").style.display = entries.length ? "none" : "";
-  scheduleRender(); scheduleCounts();
+  scheduleRender(); scheduleCounts(); scheduleGraph(); scheduleFind();
   if(drawerDirty){ updateMarkCounts(); renderDrawer(); }
+}
+function autoMark(e, note){ bookmarks.set(e.id, note); drawerDirty = true; }
+// A .log file doesn't say which lines belong to the same message, so it's worked out from the
+// identical header plus the shape of the line (stack frames, "(Filename: ...)", blank lines)
+const RE_REST = /^(\s|$|at |\(Filename:|Caused by:|Process: |\.\.\. \d+ more)|^[\w.$<>`+\/|\[\],]+:[\w.$<>`|]+\s?\(.*\)/;
+function joinImported(e, prev){
+  if(!prev || e.head || e.meta || !e.t || e.t !== prev.t || e.pid !== prev.pid || e.tid !== prev.tid || e.tag !== prev.tag || e.lvl !== prev.lvl) return;
+  if(e.tag !== "AndroidRuntime" && !RE_REST.test(e.msg)) return;
+  if(e.msg.startsWith("FATAL EXCEPTION")) return;
+  e.head = prev.head || prev;
+  if(e.msg.trim()) e.head.kids = (e.head.kids || 0) + 1;
+}
+// A recording is noticed a few seconds after it starts and ends, so the lines in between are
+// handed to the right attempt afterwards, and the issues are counted again
+let redoAttempts = false;
+function assignAttempts(){
+  redoAttempts = false;
+  const at = new Map(), add = (i, f) => { if(!at.has(i)) at.set(i, []); at.get(i).push(f); };
+  const first = entries.length ? entries[0].id : 0;
+  let cur = 0;
+  for(const a of attempts.values()){
+    a.lines = a.issues = 0; a.s = null;
+    const mark = entryById(a.id), i = a.rec && mark ? placeByTime(entries, mark, true) : a.id - first;
+    add(Math.max(0, i), () => cur = a.n);
+    if(mark && a.rec) mark.pos = (entries[i - 1] ? entries[i - 1].id : -1) + 0.4;
+    if(a.end){
+      const j = placeByTime(entries, a.end, true);
+      add(Math.max(0, j), () => { if(cur === a.n) cur = 0; });
+      a.end.pos = (entries[j - 1] ? entries[j - 1].id : -1) + 0.6;
+    }
+  }
+  const moments = [];
+  issues = []; issueByKey = new Map(); crashByPid.clear(); lowFps = 0;
+  entries.forEach((e, i) => {
+    const f = at.get(i); if(f) f.forEach(x => x());
+    if(e.meta){ if(e.meta === "moment") moments.push(e); return; }
+    e.att = cur;
+    const a = attempts.get(cur); if(a){ a.lines++; if(a.s === null && e.s !== null) a.s = e.s; }
+    detectIssue(e);
+  });
+  for(const m of moments){ const b = entryById(Math.floor(m.pos)); if(b && !b.meta) m.att = b.att; }
+  attDirty = drawerDirty = true;
+}
+function trackAttempt(e){
+  if(e.meta === "attempt"){
+    curAtt = e.att;
+    attempts.set(e.att, {n: e.att, result: "", t: e.at, id: e.id, s: null, lines: 0, issues: 0, video: e.video || "", rec: e.s !== null, end: null});
+    if(e.s !== null){ redoAttempts = true; if(entries.length && wasRunning) toast(`Recording detected: attempt ${e.att} started`); }
+    if(attFilter !== null) attFilter = e.att;          // looking at one attempt: move on to the new one
+    attDirty = true; drawerDirty = true;
+  } else if(e.meta === "result"){
+    const a = attempts.get(e.att);
+    if(a){ a.result = e.result === "none" ? "" : e.result; attDirty = true; drawerDirty = true; }
+  } else if(e.meta === "end"){
+    const a = attempts.get(e.att);
+    if(a){ a.end = e; redoAttempts = true; if(curAtt === e.att) curAtt = 0; if(wasRunning) toast(`Attempt ${e.att} ended with the recording`); }
+    else e.gone = true;
+  } else if(e.meta === "resume"){
+    const a = attempts.get(e.att);
+    if(a && a.end){ a.end.gone = true; a.end = null; curAtt = e.att; redoAttempts = true; }
+  } else if(e.meta === "moment"){
+    const j = placeByTime(entries, e, true), before = entries[j - 1];
+    e.pos = before ? before.id + 0.5 : -1;
+    e.att = before ? before.att : curAtt;
+  } else {
+    e.att = curAtt;
+    const a = attempts.get(curAtt);
+    if(a){ a.lines++; if(a.s === null && e.s !== null) a.s = e.s; }
+  }
 }
 
 // ------------------------------------------------------------------ rendering
@@ -2059,9 +2476,21 @@ const quietScroll = () => { quietUntil = performance.now() + 300; };   // our ow
 function scheduleRender(){ if(!renderQueued){ renderQueued = true; requestAnimationFrame(render); } }
 function esc(s){ return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
 let hlRx = null;
+let findTest = null, findRx = null, findHits = [], findAt = -1, findId = null, findT = null;
 function highlight(s){
   const h = esc(s);
+  if(findRx) return h.replace(findRx, "<mark>$&</mark>");
   return hlRx ? h.replace(hlRx, "<mark>$&</mark>") : h;
+}
+const attName = a => tr(`Attempt ${a.n}`) + (a.result ? " · " + tr(a.result === "ok" ? "OK" : "Failed") : "");
+function attLength(a){
+  const m = a && a.end && entryById(a.id); if(!m || m.s === null || a.end.s === null) return "";
+  const n = Math.max(0, a.end.s - m.s); return n < 60 ? n + " s" : Math.floor(n / 60) + " min " + n % 60 + " s";
+}
+function markText(e){
+  if(e.meta === "attempt") return "▶ " + [attName(attempts.get(e.att) || {n: e.att}), e.at, e.video].filter(Boolean).join(" · ");
+  if(e.meta === "end") return "■ " + [tr(`End of attempt ${e.att}`), e.at, attLength(attempts.get(e.att))].filter(Boolean).join(" · ");
+  return ["⚑ " + tr("Moment marked"), e.t.slice(0, 8), e.att ? tr(`Attempt ${e.att}`) : "", e.app, bookmarks.get(e.id)].filter(Boolean).join(" · ");
 }
 function render(){
   renderQueued = false;
@@ -2074,11 +2503,16 @@ function render(){
   let html = "";
   for(let i = start; i < end; i++){
     const e = filtered[i];
-    const cls = "row lvl-" + e.lvl + " cat-" + e.cat + (i & 1 ? " odd" : "") + (selected.has(e.id) ? " sel" : "") + (e.id === focusId ? " focus" : "") + (e.id === contextId ? " anchor" : "") + (bookmarks.has(e.id) ? " bm" : "");
+    if(e.meta){
+      const a = e.meta === "attempt" && attempts.get(e.att);
+      html += `<div class="row mark ${a && a.result === "failed" ? "failed" : ""}${selected.has(e.id) ? " sel" : ""}${e.id === focusId ? " focus" : ""}" data-i="${i}">${esc(markText(e))}</div>`;
+      continue;
+    }
+    const cls = "row lvl-" + e.lvl + " cat-" + e.cat + (i & 1 ? " odd" : "") + (selected.has(e.id) ? " sel" : "") + (e.id === focusId ? " focus" : "") + (e.id === contextId ? " anchor" : "") + (bookmarks.has(e.id) ? " bm" : "") + (e.qa ? " qam" : "") + (e.id === findId ? " hit" : "") + (e.head && expanded.has(e.head.id) ? " kid" : "");
     html += `<div class="${cls}" data-i="${i}"><div class="rail"></div><div class="ck"><i></i></div>` +
       `<div class="t">${e.t}</div><div class="p">${e.pid}${e.tid ? " / " + e.tid : ""}</div>` +
       `<div class="lv">${e.lvl}</div><div class="tg2" style="--h:${tagHue(e.tag)}" title="${esc(e.tag)}">${esc(e.tag)}</div>` +
-      `<div class="m">${highlight(e.msg)}</div></div>`;
+      `<div class="m">${settings.collapse && e.kids ? `<span class="tw" data-tw="${e.id}" title="${esc(tr("Show or hide the rest of this message"))}">${expanded.has(e.id) ? "▾" : "▸"} +${e.kids}</span>` : ""}${highlight(e.msg)}</div></div>`;
   }
   const following = $("follow").checked;
   $("jumpLatest").hidden = following || !filtered.length;
@@ -2091,7 +2525,7 @@ let countsQueued = false;
 function scheduleCounts(){ if(!countsQueued){ countsQueued = true; setTimeout(()=>{ countsQueued = false; updateCounts(); }, 250); } }
 const fmt = n => n.toLocaleString();
 function updateCounts(){
-  $("counts").innerHTML = `<b>${fmt(filtered.length)}</b> shown of ${fmt(entries.length)} · ${fmt(ignoredCount)} ignored · <b>${fmt(selected.size)}</b> selected${appActive() ? ` · <span title="${esc([...watchedSet].join(", "))}">${watchedSet.size} app${watchedSet.size > 1 ? "s" : ""}</span>` : ""}`;
+  $("counts").innerHTML = `<b>${fmt(filtered.length)}</b> shown of ${fmt(entries.length)} · ${fmt(ignoredCount)} ignored${collapsedCount ? ` · ${fmt(collapsedCount)} collapsed` : ""} · <b>${fmt(selected.size)}</b> selected${appActive() ? ` · <span title="${esc([...watchedSet].join(", "))}">${watchedSet.size} app${watchedSet.size > 1 ? "s" : ""}</span>` : ""}`;
   document.querySelectorAll("#levels .tg").forEach(el => el.querySelector(".n").textContent = fmt(lvlCount[el.dataset.k]||0));
   document.querySelectorAll("#cats .tg").forEach(el => el.querySelector(".n").textContent = fmt(catCount[el.dataset.k]||0));
 }
@@ -2142,16 +2576,44 @@ function setFocus(id){
   if(!e){ $("detail").classList.add("hidden"); return; }
   $("detail").classList.remove("hidden");
   const catName = CATS.find(c => c[0] === e.cat)[1];
-  $("dMeta").textContent = [e.d && (e.d + " " + e.t), e.pid && ("pid " + e.pid + (e.tid ? " tid " + e.tid : "") + (pidName.get(e.pid) ? " (" + pidName.get(e.pid) + ")" : "")), LEVEL_NAMES[e.lvl], "tag " + (e.tag || "(none)"), "source " + catName].filter(Boolean).join("   ");
-  $("dMsg").textContent = e.msg;
+  $("dMeta").setAttribute("data-raw", "");
+  $("dMeta").textContent = [e.d && (e.d + " " + e.t), e.pid && ("pid " + e.pid + (e.tid ? " tid " + e.tid : "") + (pidName.get(e.pid) ? " (" + pidName.get(e.pid) + ")" : "")), tr(LEVEL_NAMES[e.lvl]), tr("tag") + " " + (e.tag || tr("(none)")), tr("source") + " " + tr(catName)].filter(Boolean).join("   ");
+  if(e.meta) $("dMeta").textContent = [e.d && (e.d + " " + e.t), e.app].filter(Boolean).join("   ");
+  $("dIgnoreText").disabled = !!e.meta;
+  $("dMsg").textContent = wholeText(e);
+  const shot = e.meta === "moment" && e.shot && e.session;
+  $("dShot").hidden = !shot;
+  if(shot) $("dShot").src = shotUrl(e);
   $("dOnlyTag").disabled = $("dIgnoreTag").disabled = !e.tag;
 }
+function toggleMessage(id, open){
+  const e = entryById(id); if(!e || !e.kids || !settings.collapse) return;
+  const want = open === undefined ? !expanded.has(id) : open;
+  if(want === expanded.has(id)) return;
+  if(want) expanded.add(id); else expanded.delete(id);
+  const vp = $("vp"), top = vp.scrollTop, following = $("follow").checked;
+  if(want) $("follow").checked = false;               // you're about to read it: stay here
+  rebuild(true);
+  if(!following || want){ stickBottom = false; $("spacer").style.height = (filtered.length * ROW_H) + "px"; quietScroll(); vp.scrollTop = top; }
+}
+// a collapsed message is copied and exported whole
+function withRest(list){
+  const have = new Set(list.map(e => e.id)), out = [];
+  for(const e of list){
+    out.push(e);
+    if(!e.kids || !settings.collapse || expanded.has(e.id)) continue;
+    for(let j = e.id - entries[0].id + 1; entries[j] && entries[j].head === e; j++) if(!have.has(entries[j].id)) out.push(entries[j]);
+  }
+  return out;
+}
+const wholeText = e => e.meta ? markText(e) : e.kids && settings.collapse && !expanded.has(e.id) ? withRest([e]).map(x => x.msg).join("\n") : e.msg;
 function selectRange(a, b){
   const [s, t] = a < b ? [a, b] : [b, a];
   for(let i = s; i <= t; i++) selected.add(filtered[i].id);
 }
 $("rows").addEventListener("click", ev => {
   const row = ev.target.closest(".row"); if(!row) return;
+  const tw = ev.target.closest("[data-tw]"); if(tw){ toggleMessage(+tw.dataset.tw); return; }
   const i = +row.dataset.i, e = filtered[i];
   if(ev.shiftKey && anchorIdx !== null){ selectRange(anchorIdx, i); }
   else if(ev.target.closest(".ck") || ev.ctrlKey || ev.metaKey){
@@ -2190,6 +2652,8 @@ $("jumpLatest").onclick = goLatest;
 window.addEventListener("resize", scheduleRender);
 
 document.addEventListener("keydown", ev => {
+  if((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "f"){ ev.preventDefault(); openFind(); return; }
+  if(ev.key === "F3"){ ev.preventDefault(); if($("findBar").hidden) openFind(); else stepFind(ev.shiftKey ? -1 : 1); return; }
   const typing = /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName);
   if(typing) return;
   const mod = ev.ctrlKey || ev.metaKey;
@@ -2197,12 +2661,18 @@ document.addEventListener("keydown", ev => {
   else if(ev.key === "F2"){ ev.preventDefault(); stepMarks("bm", ev.shiftKey ? -1 : 1); }
   else if(ev.key === "F8"){ ev.preventDefault(); stepMarks("issues", ev.shiftKey ? -1 : 1); }
   else if((ev.key === "b" || ev.key === "B") && !mod && !ev.altKey && focusId !== null){ ev.preventDefault(); toggleBookmark(focusId); }
+  else if((ev.key === "n" || ev.key === "N") && !mod && !ev.altKey){ ev.preventDefault(); $("attNew").click(); }
+  else if((ev.key === "ArrowRight" || ev.key === "ArrowLeft") && !mod && focusId !== null){
+    const e = entryById(focusId), h = e && (e.head || e);
+    if(h && h.kids){ ev.preventDefault(); if(ev.key === "ArrowLeft" && e.head) setFocus(h.id); toggleMessage(h.id, ev.key === "ArrowRight"); }
+  }
+  else if(ev.key === "Escape" && !$("findBar").hidden) closeFind();
   else if(ev.key === "Escape"){ $("selNone").click(); }
   else if(ev.key === "End" && !mod){ ev.preventDefault(); goLatest(); }
   else if(ev.key === "Home" && !mod){ ev.preventDefault(); $("follow").checked = false; quietScroll(); $("vp").scrollTop = 0; scheduleRender(); }
   else if(mod && ev.key.toLowerCase() === "c" && !window.getSelection().toString()){
     const list = selected.size ? entries.filter(e => selected.has(e.id)) : entries.filter(e => e.id === focusId);
-    if(list.length){ copy(list.map(e => e.raw).join("\n")); toast(`Copied ${fmt(list.length)} line${list.length>1?"s":""}`); }
+    if(list.length){ copy(withRest(list).map(e => e.raw).join("\n")); toast(`Copied ${fmt(list.length)} line${list.length>1?"s":""}`); }
   }
   else if(ev.key === "ArrowDown" || ev.key === "ArrowUp"){
     if(!filtered.length) return;
@@ -2230,7 +2700,7 @@ document.addEventListener("keydown", ev => {
 $("selAll").onclick = () => { filtered.forEach(e => selected.add(e.id)); scheduleRender(); updateCounts(); };
 $("selNone").onclick = () => { selected.clear(); anchorIdx = null; scheduleRender(); updateCounts(); };
 $("dClose").onclick = () => { setFocus(null); scheduleRender(); };
-$("dCopy").onclick = () => { const e = entries.find(x => x.id === focusId); if(e){ copy(e.raw); toast("Line copied"); } };
+$("dCopy").onclick = () => { const e = entries.find(x => x.id === focusId); if(e){ copy(withRest([e]).map(x => x.raw).join("\n")); toast("Line copied"); } };
 $("dOnlyTag").onclick = () => { const e = entries.find(x => x.id === focusId); if(e){ $("search").value = "tag:" + e.tag; onSearch(); } };
 $("dIgnoreTag").onclick = () => { const e = entries.find(x => x.id === focusId); if(e) addIgnore("tag:" + e.tag); };
 $("dIgnoreText").onclick = () => {
@@ -2280,7 +2750,7 @@ $("backSearch").onclick = () => {
 };
 $("dContext").onclick = () => showInContext(focusId);
 $("rows").addEventListener("dblclick", ev => {
-  const row = ev.target.closest(".row"); if(!row || ev.target.closest(".ck")) return;
+  const row = ev.target.closest(".row"); if(!row || ev.target.closest(".ck, .tw")) return;
   showInContext(filtered[+row.dataset.i].id);
 });
 
@@ -2289,8 +2759,9 @@ function csvCell(s){ s = String(s ?? ""); return /[",\n\r]/.test(s) ? '"' + s.re
 function stamp(){ const d = new Date(), p = n => String(n).padStart(2,"0"); return `${d.getFullYear()}${p(d.getMonth()+1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`; }
 $("export").onclick = () => {
   const scope = $("expScope").value, f = $("expFmt").value;
-  const list = scope === "selected" ? entries.filter(e => selected.has(e.id)) : scope === "filtered" ? filtered
-             : scope === "bookmarked" ? entries.filter(e => bookmarks.has(e.id)) : entries;
+  const base = scope === "selected" ? entries.filter(e => selected.has(e.id)) : scope === "filtered" ? filtered
+             : scope === "bookmarked" ? visibleBookmarks().map(entryById) : entries.filter(attOk);
+  const list = scope === "selected" || scope === "filtered" ? withRest(base) : base;
   if(!list.length && scope === "bookmarked"){ toast("No bookmarks yet. Select a line and press B."); return; }
   if(!list.length){ toast(scope === "selected" ? "No lines selected. Tick lines first, or choose “All shown lines”." : "Nothing to export yet."); return; }
   const catName = k => CATS.find(c => c[0] === k)[1];
@@ -2416,7 +2887,9 @@ async function importFiles(files){
     const text = await f.text();
     const lines = text.split(/\r?\n/).filter(Boolean);
     stickBottom = false;
+    const live = curAtt; curAtt = 0;
     addLines(lines);
+    if(wasRunning) curAtt = live;
     toast(`Loaded ${fmt(lines.length)} lines from ${f.name}`);
   }
 }
@@ -2501,11 +2974,12 @@ function entryById(id){
 }
 // group = true: identical problems (same text, numbers ignored) are counted on one issue
 function addIssue(kind, e, title, sub, group){
-  const key = group ? kind + "|" + normKey(title) : kind + "|" + e.id;
+  const key = (group ? kind + "|" + normKey(title) : kind + "|" + e.id) + "|" + (e.att || 0);   // counted per attempt
   let it = issueByKey.get(key);
   if(it){ it.count++; drawerDirty = true; return it; }
   if(issues.length >= 2000) return null;
-  it = {id: ++issueSeq, kind, entryId: e.id, title: title.slice(0, 300), sub: (sub || "").slice(0, 300), time: e.t, pid: e.pid, count: 1, key};
+  it = {id: ++issueSeq, kind, entryId: e.id, title: title.slice(0, 300), sub: (sub || "").slice(0, 300), time: e.t, pid: e.pid, count: 1, key, att: e.att || 0};
+  const a = attempts.get(it.att); if(a) a.issues++;
   issues.push(it); issueByKey.set(key, it); drawerDirty = true;
   return it;
 }
@@ -2547,11 +3021,13 @@ function detectIssue(e){
   }
 }
 function issueVisible(it){
+  if(attFilter !== null && it.att !== attFilter) return false;
   if(!appActive() || !settings.issuesAppOnly) return true;
   const e = entryById(it.entryId);
   return e ? appMatch(e) : true;
 }
 const visibleIssues = () => issues.filter(issueVisible);
+const visibleBookmarks = () => [...bookmarks.keys()].filter(id => { const e = entryById(id); return e && attOk(e); }).sort((a, b) => orderOf(a) - orderOf(b));
 function pruneMarks(){
   // drop issues and bookmarks whose lines were discarded to stay under the line limit
   const first = entries.length ? entries[0].id : Infinity;
@@ -2562,24 +3038,29 @@ function pruneMarks(){
 }
 function resetMarks(){
   issues = []; issueByKey = new Map(); bookmarks.clear(); crashByPid.clear(); lowFps = 0; drawerDirty = true;
-  updateMarkCounts(); renderDrawer();
+  attempts = new Map(); curAtt = 0; attFilter = null; expanded.clear(); noiseRange = null; noise = null; collapsedCount = 0; attDirty = true;
+  updateMarkCounts(); renderDrawer(); syncAttempts(); scheduleGraph();
 }
 function updateMarkCounts(){
   const n = visibleIssues().length;
   $("issuesCnt").textContent = n;
   $("issuesCnt").classList.toggle("hot", n > 0);
-  $("bmCnt").textContent = bookmarks.size;
+  $("bmCnt").textContent = visibleBookmarks().length;
+  if(attDirty) syncAttempts();
 }
 function goToEntry(id){
   if(!entryById(id)){ toast("That line is no longer in memory."); return; }
+  const e = entryById(id);
+  if(!attOk(e)) setAttFilter(null);
+  if(e.head && settings.collapse && !expanded.has(e.head.id)){ expanded.add(e.head.id); rebuild(true); }
   if(filtered.some(e => e.id === id)) scrollToEntry(id, 0.3);
   else showInContext(id);
 }
 function stepMarks(kind, dir){
-  const ids = kind === "bm" ? [...bookmarks.keys()].sort((a, b) => a - b) : visibleIssues().map(it => it.entryId);
+  const ids = kind === "bm" ? visibleBookmarks() : visibleIssues().map(it => it.entryId);
   if(!ids.length){ toast(kind === "bm" ? "No bookmarks yet. Select a line and press B." : "No issues found so far."); return; }
-  const ref = focusId === null ? (dir > 0 ? -Infinity : Infinity) : focusId;
-  let target = dir > 0 ? ids.find(id => id > ref) : [...ids].reverse().find(id => id < ref);
+  const ref = focusId === null ? (dir > 0 ? -Infinity : Infinity) : orderOf(focusId);
+  let target = dir > 0 ? ids.find(id => orderOf(id) > ref) : [...ids].reverse().find(id => orderOf(id) < ref);
   if(target === undefined){ target = dir > 0 ? ids[0] : ids[ids.length - 1]; toast(dir > 0 ? "Back to the first one" : "Back to the last one"); }
   goToEntry(target);
 }
@@ -2593,18 +3074,22 @@ function toggleBookmark(id){
 function syncBmButton(){ $("dBm").textContent = focusId !== null && bookmarks.has(focusId) ? "Remove bookmark" : "Bookmark"; }
 function issueTitle(it){
   const proc = procOf(it.pid);
-  return it.title.replace("{proc}", proc || (it.pid ? "pid " + it.pid : "unknown process"));
+  const t = it.title.replace("{proc}", proc || (it.pid ? "pid " + it.pid : tr("unknown process")));
+  // titles we write ourselves are translated; ANR and exception titles are the log's own words
+  return it.kind === "anr" || it.kind === "exception" ? t : tr(t);
 }
-function openDrawer(tab){ drawerTab = tab; $("drawer").hidden = false; drawerDirty = true; renderDrawer(); }
-function toggleDrawer(tab){ if(!$("drawer").hidden && drawerTab === tab) $("drawer").hidden = true; else openDrawer(tab); }
+function openDrawer(tab){ drawerTab = tab; $("drawer").hidden = false; drawerDirty = true; renderDrawer(); scheduleGraph(); }
+function toggleDrawer(tab){ if(!$("drawer").hidden && drawerTab === tab){ $("drawer").hidden = true; scheduleGraph(); } else openDrawer(tab); }
 function renderDrawer(){
   if($("drawer").hidden || !drawerDirty) return;
   drawerDirty = false;
   $("tabIssues").setAttribute("aria-selected", drawerTab === "issues");
   $("tabBm").setAttribute("aria-selected", drawerTab === "bm");
   $("tabNoise").setAttribute("aria-selected", drawerTab === "noise");
-  $("dwPrev").hidden = $("dwNext").hidden = drawerTab === "noise";
+  $("tabAtt").setAttribute("aria-selected", drawerTab === "att");
+  $("dwPrev").hidden = $("dwNext").hidden = drawerTab === "noise" || drawerTab === "att";
   const list = $("dwList"), note = $("dwNote");
+  if(drawerTab === "att"){ renderAttempts(note, list); return; }
   if(drawerTab === "noise"){ renderNoise(note, list); return; }
   if(drawerTab === "issues"){
     const vis = visibleIssues(), byKind = {};
@@ -2614,21 +3099,22 @@ function renderDrawer(){
     list.innerHTML = vis.length ? vis.map(it => {
       const proc = procOf(it.pid);
       return `<div class="it${it.entryId === focusId ? " cur" : ""}" tabindex="0" data-id="${it.entryId}">` +
-        `<div class="top"><span class="kb k-${it.kind}">${ISSUE[it.kind]}</span><span class="when">${esc(it.time.slice(0, 8))}</span>${it.count > 1 ? `<span class="cnt">×${it.count}</span>` : ""}</div>` +
+        `<div class="top"><span class="kb k-${it.kind}">${ISSUE[it.kind]}</span><span class="when">${esc(it.time.slice(0, 8))}</span>${it.att && attFilter === null ? `<span class="when">${esc(tr(`Attempt ${it.att}`))}</span>` : ""}${it.count > 1 ? `<span class="cnt">×${it.count}</span>` : ""}</div>` +
         `<div class="ttl">${esc(issueTitle(it))}</div>` +
         (it.sub ? `<div class="sub">${esc(it.sub)}</div>` : (proc && !it.title.includes("{proc}") ? `<div class="sub">${esc(proc)}</div>` : "")) + `</div>`;
     }).join("") : `<div class="empty2">Crashes, native crashes, ANRs, Unity exceptions, out-of-memory errors, apps that die or are killed for low memory, and FPS drops on Quest show up here as they happen.</div>`;
   } else {
-    const ids = [...bookmarks.keys()].sort((a, b) => a - b);
-    note.innerHTML = `<span>${ids.length} bookmark${ids.length === 1 ? "" : "s"}</span>` +
+    const ids = visibleBookmarks();
+    note.innerHTML = `<label class="chk" style="flex-basis:100%" title="Take a screenshot with the controller to mark a moment without leaving the headset"><input type="checkbox" id="dwMarks" ${settings.marks ? "checked" : ""}> Headset screenshots mark a moment</label><span>${ids.length} bookmark${ids.length === 1 ? "" : "s"}</span>` +
       (ids.length ? `<button id="dwBmExport" style="margin-left:auto">Export</button><button id="dwBmClear">Clear all</button>` : "");
     list.innerHTML = ids.length ? ids.map(id => {
       const e = entryById(id); if(!e) return "";
       return `<div class="it${id === focusId ? " cur" : ""}" tabindex="0" data-id="${id}">` +
-        `<div class="top"><span class="when">${esc(e.t.slice(0, 12))}</span><span class="kb" style="color:var(--l-${e.lvl.toLowerCase()})">${e.lvl}</span><span>${esc(e.tag)}</span><button class="x" data-del="${id}" title="Remove bookmark">✕</button></div>` +
-        `<div class="ttl">${esc(e.msg.slice(0, 220))}</div>` +
+        `<div class="top"><span class="when">${esc(e.t.slice(0, 12))}</span><span class="kb" style="color:var(--l-${e.lvl.toLowerCase()})">${e.lvl}</span><span>${esc(e.meta ? e.app : e.tag)}</span><button class="x" data-del="${id}" title="Remove bookmark">✕</button></div>` +
+        `<div class="ttl">${e.meta ? "⚑ " + esc(tr("Moment marked") + (e.att ? " · " + tr(`Attempt ${e.att}`) : "")) : esc(e.msg.slice(0, 220))}</div>` +
+        (e.meta && e.shot && e.session ? `<img src="${esc(shotUrl(e))}" alt="Screenshot of the marked moment" loading="lazy">` : "") +
         `<input type="text" data-note="${id}" placeholder="Add a note…" value="${esc(bookmarks.get(id) || "")}"></div>`;
-    }).join("") : `<div class="empty2">Select a line and press <b>B</b> (or the Bookmark button in the line details) to keep it here. F2 and Shift+F2 jump between bookmarks.</div>`;
+    }).join("") : `<div class="empty2">Select a line and press <b>B</b> (or the Bookmark button in the line details) to keep it here. F2 and Shift+F2 jump between bookmarks.<br><br>In the headset, take a screenshot with the controller: it marks that moment here, with the picture.</div>`;
   }
 }
 $("issuesBtn").onclick = () => toggleDrawer("issues");
@@ -2636,7 +3122,8 @@ $("bmBtn").onclick = () => toggleDrawer("bm");
 $("tabIssues").onclick = () => openDrawer("issues");
 $("tabBm").onclick = () => openDrawer("bm");
 $("tabNoise").onclick = () => { noise = null; openDrawer("noise"); };
-$("dwClose").onclick = () => { $("drawer").hidden = true; };
+$("tabAtt").onclick = () => openDrawer("att");
+$("dwClose").onclick = () => { $("drawer").hidden = true; scheduleGraph(); };
 $("dwNext").onclick = () => stepMarks(drawerTab, 1);
 $("dwPrev").onclick = () => stepMarks(drawerTab, -1);
 $("dBm").onclick = () => toggleBookmark(focusId);
@@ -2650,8 +3137,10 @@ $("dwList").addEventListener("keydown", ev => {
   const it = ev.target.closest(".it");
   if(ev.key === "Enter" && it && it.dataset.id && !ev.target.closest("input")){ ev.preventDefault(); goToEntry(+it.dataset.id); }
 });
+const sendMarks = () => api("/api/marks", {on: settings.marks, rec: settings.recs}).catch(() => {});
 $("dwList").addEventListener("input", ev => { const n = ev.target.dataset.note; if(n !== undefined){ bookmarks.set(+n, ev.target.value); saveBmStore(); } });
 $("dwNote").addEventListener("change", ev => {
+  if(ev.target.id === "dwMarks" || ev.target.id === "dwRecs"){ settings[ev.target.id === "dwMarks" ? "marks" : "recs"] = ev.target.checked; save(); sendMarks(); }
   if(ev.target.id === "dwAppOnly"){ settings.issuesAppOnly = ev.target.checked; save(); drawerDirty = true; updateMarkCounts(); renderDrawer(); }
 });
 $("dwNote").addEventListener("click", ev => {
@@ -2672,9 +3161,9 @@ async function loadInfo(){
   } catch {}
 }
 const deviceText = () => devInfo ? [`${devInfo.manufacturer} ${devInfo.model}`.trim(), devInfo.build && "build " + devInfo.build,
-  devInfo.android && "Android " + devInfo.android, devInfo.battery != null && `battery ${devInfo.battery}%` + (devInfo.bat_temp != null ? ` (${devInfo.bat_temp} °C)` : "")]
+  devInfo.android && "Android " + devInfo.android, devInfo.battery != null && `${tr("battery")} ${devInfo.battery}%` + (devInfo.bat_temp != null ? ` (${devInfo.bat_temp} °C)` : "")]
   .filter(Boolean).join(" · ") : "";
-const appsText = () => devInfo ? devInfo.apps.map(a => a.installed ? `${a.pkg} ${a.version} (${a.code})` : `${a.pkg} (not installed)`).join(", ") : "";
+const appsText = () => devInfo ? devInfo.apps.map(a => a.installed ? `${a.pkg} ${a.version} (${a.code})` : `${a.pkg} (${tr("not installed")})`).join(", ") : "";
 function renderInfo(){
   const el = $("devLine");
   if(!devInfo){ el.hidden = true; return; }
@@ -2685,34 +3174,44 @@ function renderInfo(){
 setInterval(() => { if(wasRunning) loadInfo(); }, 60000);
 
 function bugSummary(){
-  const vis = visibleIssues(), bms = [...bookmarks.keys()].sort((a, b) => a - b).map(id => entryById(id)).filter(Boolean);
-  const timed = entries.filter(e => e.t);
+  const vis = visibleIssues(), bms = visibleBookmarks().map(entryById);
+  const inView = entries.filter(e => attOk(e) && !e.meta), timed = inView.filter(e => e.t);
   const span = timed.length ? `${timed[0].t.slice(0, 8)} – ${timed[timed.length - 1].t.slice(0, 8)}` : "";
   const md = [], html = [];
-  md.push(`**Log summary** (VR Log Inspector ${VERSION})`, "");
-  html.push(`<p><b>Log summary</b> (VR Log Inspector ${esc(VERSION)})</p><ul>`);
+  md.push(`**${tr("Log summary")}** (VR Log Inspector ${VERSION})`, "");
+  html.push(`<p><b>${esc(tr("Log summary"))}</b> (VR Log Inspector ${esc(VERSION)})</p><ul>`);
   const facts = [];
-  if(devInfo) facts.push(["Device", deviceText()]);
-  if(devInfo && devInfo.apps.length) facts.push(["Apps", appsText()]);
-  facts.push(["Log", [span, `${fmt(entries.length)} lines`, session && `session ${session}`].filter(Boolean).join(" · ")]);
+  if(devInfo) facts.push([tr("Device"), deviceText()]);
+  if(devInfo && devInfo.apps.length) facts.push([tr("Apps"), appsText()]);
+  if(attFilter !== null) facts.push([tr("Attempt"), attFilter ? attName(attempts.get(attFilter)) : tr("Outside the attempts")]);
+  else if(attempts.size) facts.push([tr("Attempts"), [...attempts.values()].map(attName).join(", ")]);
+  const vids = [...attempts.values()].filter(a => a.video && (attFilter === null || a.n === attFilter)).map(a => a.video);
+  if(vids.length) facts.push([tr("Recording"), vids.join(", ")]);
+  facts.push([tr("Log"), [span, tr(`${fmt(inView.length)} lines`), session && tr(`session ${session}`)].filter(Boolean).join(" · ")]);
   facts.forEach(([k, v]) => { md.push(`- **${k}:** ${v}`); html.push(`<li><b>${esc(k)}:</b> ${esc(v)}</li>`); });
   html.push("</ul>");
-  md.push("", `**Issues detected (${vis.length})**`);
-  html.push(`<p><b>Issues detected (${vis.length})</b></p>`);
+  md.push("", `**${tr(`Issues detected (${vis.length})`)}**`);
+  html.push(`<p><b>${esc(tr(`Issues detected (${vis.length})`))}</b></p>`);
   if(vis.length){
     html.push("<ul>");
     vis.slice(0, 20).forEach(it => {
-      const line = `${it.time.slice(0, 8)} · ${ISSUE[it.kind]}${it.count > 1 ? " ×" + it.count : ""} — ${issueTitle(it)}${it.sub ? " — " + it.sub : ""}`;
+      const line = `${it.time.slice(0, 8)} · ${tr(ISSUE[it.kind])}${it.count > 1 ? " ×" + it.count : ""} — ${issueTitle(it)}${it.sub ? " — " + it.sub : ""}`;
       md.push("- " + line); html.push(`<li>${esc(line)}</li>`);
     });
-    if(vis.length > 20){ md.push(`- …and ${vis.length - 20} more`); html.push(`<li>…and ${vis.length - 20} more</li>`); }
+    if(vis.length > 20){ md.push("- " + tr(`…and ${vis.length - 20} more`)); html.push(`<li>${esc(tr(`…and ${vis.length - 20} more`))}</li>`); }
     html.push("</ul>");
-  } else { md.push("- None"); html.push("<p>None</p>"); }
+  } else { md.push("- " + tr("None")); html.push(`<p>${esc(tr("None"))}</p>`); }
   if(bms.length){
-    md.push("", `**Bookmarked lines (${bms.length})**`);
-    html.push(`<p><b>Bookmarked lines (${bms.length})</b></p><ul>`);
+    md.push("", `**${tr(`Bookmarked lines (${bms.length})`)}**`);
+    html.push(`<p><b>${esc(tr(`Bookmarked lines (${bms.length})`))}</b></p><ul>`);
     bms.forEach(e => {
       const note = bookmarks.get(e.id);
+      if(e.meta){
+        const line = [e.t.slice(0, 12), tr("Moment marked"), e.att && tr(`Attempt ${e.att}`), e.app, e.shot].filter(Boolean).join(" · ");
+        md.push(`- ⚑ ${line}${note ? " — _" + note + "_" : ""}`);
+        html.push(`<li>⚑ ${esc(line)}${note ? " — <i>" + esc(note) + "</i>" : ""}</li>`);
+        return;
+      }
       md.push(`- \`${e.t} ${e.lvl} ${e.tag}\` ${e.msg}${note ? " — _" + note + "_" : ""}`);
       html.push(`<li><code>${esc(e.t + " " + e.lvl + " " + e.tag)}</code> ${esc(e.msg)}${note ? " — <i>" + esc(note) + "</i>" : ""}</li>`);
     });
@@ -2743,6 +3242,7 @@ function saveBmStore(){
   if(!session) return;
   const out = {};
   for(const [id, note] of bookmarks){ const e = entryById(id); if(e && e.sid !== undefined) out[e.sid] = note; }
+  for(const e of entries) if((e.qa || e.meta === "moment") && e.sid !== undefined && !bookmarks.has(e.id)) out[e.sid] = null;
   bmStore = out;
   try { localStorage.setItem(bmKey(session), JSON.stringify(out)); } catch {}
 }
@@ -2794,15 +3294,26 @@ $("recNo").onclick = () => { $("recBar").hidden = true; };
 // ------------------------------------------------------------------ noise finder
 let noise = null;
 const escRe = s => s.replace(/[.*+?^${}()|[\]\\\/]/g, "\\$&");
-function computeNoise(){
-  const counts = new Map();
-  for(const e of filtered){
-    if(!e.msg.trim() || e.head) continue;           // count each message once, not its stack trace
+const noiseIds = new Map();                          // "tag + message without numbers" -> small number
+function noiseId(e){
+  if(e.nk === undefined){
     const key = e.tag + "\u0000" + normKey(e.msg);
-    const c = counts.get(key);
-    if(c) c.n++; else counts.set(key, {n: 1, tag: e.tag, msg: e.msg, lvl: e.lvl});
+    let n = noiseIds.get(key); if(n === undefined) noiseIds.set(key, n = noiseIds.size);
+    e.nk = n;
   }
-  const total = filtered.filter(e => !e.head).length || 1;
+  return e.nk;
+}
+const inRange = e => !noiseRange || (e.s !== null && e.s >= noiseRange[0] && e.s <= noiseRange[1]);
+function computeNoise(){
+  const counts = new Map(); let total = 0;
+  for(const e of filtered){
+    if(e.meta || e.head || !inRange(e)) continue;    // count each message once, not its stack trace
+    total++;
+    if(!e.msg.trim()) continue;
+    const key = noiseId(e), c = counts.get(key);
+    if(c) c.n++; else counts.set(key, {n: 1, key, tag: e.tag, msg: e.msg, lvl: e.lvl});
+  }
+  total = total || 1;
   return {total, top: [...counts.values()].filter(c => c.n > 1).sort((a, b) => b.n - a.n).slice(0, 30)};
 }
 function noisePattern(c){
@@ -2811,12 +3322,13 @@ function noisePattern(c){
   return `/^${escRe(c.tag)} ${body}$/`;
 }
 function renderNoise(note, list){
-  if(!noise) noise = computeNoise();
-  note.innerHTML = `<span>Most repeated messages among the ${fmt(noise.total)} shown.</span><button id="dwNoiseRefresh" style="margin-left:auto">Refresh</button>`;
+  if(!noise){ noise = computeNoise(); scheduleGraph(); }
+  note.innerHTML = (noiseRange ? `<span style="flex-basis:100%"><b>${clock(noiseRange[0])} – ${clock(noiseRange[1])}</b> <button id="dwRangeClear">Whole log</button></span>`
+    : `<span style="flex-basis:100%">Drag over the graph to look at just one part.</span>`) + `<span>Most repeated messages among the ${fmt(noise.total)} shown.</span><button id="dwNoiseRefresh" style="margin-left:auto">Refresh</button>`;
   list.innerHTML = noise.top.length ? noise.top.map((c, i) => {
     const pct = 100 * c.n / noise.total;
     return `<div class="it noise" data-n="${i}" style="cursor:default">` +
-      `<div class="top"><span class="kb" style="color:var(--l-${c.lvl.toLowerCase()})">${c.lvl}</span><span>${esc(c.tag)}</span>` +
+      `<div class="top">${i < NOISE_HUES.length ? `<span class="swatch" style="background:${noiseColor(i)}"></span>` : ""}<span class="kb" style="color:var(--l-${c.lvl.toLowerCase()})">${c.lvl}</span><span>${esc(c.tag)}</span>` +
       `<span class="cnt">${fmt(c.n)} · ${pct < 1 ? pct.toFixed(1) : Math.round(pct)}%</span></div>` +
       `<div class="ttl">${esc(c.msg.slice(0, 200))}</div><div class="bar" style="width:${Math.max(2, Math.min(100, pct))}%"></div>` +
       `<div class="acts"><button data-ign="msg" title="Ignore this message, whatever its numbers">Ignore message</button>` +
@@ -2830,7 +3342,8 @@ $("dwList").addEventListener("click", ev => {
   addIgnore(b.dataset.ign === "tag" ? "tag:" + c.tag : noisePattern(c));
   noise = null; drawerDirty = true; renderDrawer();
 }, true);
-$("dwNote").addEventListener("click", ev => { if(ev.target.id === "dwNoiseRefresh"){ noise = null; drawerDirty = true; renderDrawer(); } });
+$("dwNote").addEventListener("click", ev => { if(ev.target.id === "dwRangeClear") noiseRange = null;
+  if(ev.target.id === "dwNoiseRefresh" || ev.target.id === "dwRangeClear"){ noise = null; drawerDirty = true; renderDrawer(); } });
 
 // ------------------------------------------------------------------ updates
 let updState = "", updPollT = null, serverBoot = 0;
@@ -2915,6 +3428,8 @@ function applyAppearance(){
   $("themes").querySelectorAll(".th").forEach(b => b.setAttribute("aria-checked", b.dataset.t === settings.theme));
   $("density").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.d === settings.density));
   $("optTags").checked = settings.colorTags; $("optTint").checked = settings.tintRows; $("optZebra").checked = settings.zebra;
+  $("optCollapse").checked = settings.collapse; $("optGraph").checked = settings.graph;
+  scheduleGraph();
   scheduleRender();
 }
 $("themes").innerHTML = THEMES.map(([k, name, c]) =>
@@ -2923,7 +3438,7 @@ $("themes").innerHTML = THEMES.map(([k, name, c]) =>
   `<span class="nm">${name}</span></button>`).join("");
 $("themes").addEventListener("click", ev => { const b = ev.target.closest(".th"); if(!b) return; settings.theme = b.dataset.t; save(); applyAppearance(); });
 $("density").addEventListener("click", ev => { const b = ev.target.closest("button"); if(!b) return; settings.density = b.dataset.d; save(); applyAppearance(); });
-[["optTags","colorTags"],["optTint","tintRows"],["optZebra","zebra"]].forEach(([id, key]) =>
+[["optTags","colorTags"],["optTint","tintRows"],["optZebra","zebra"],["optGraph","graph"]].forEach(([id, key]) =>
   $(id).addEventListener("change", () => { settings[key] = $(id).checked; save(); applyAppearance(); }));
 sysLight.addEventListener("change", () => { if(settings.theme === "system") applyAppearance(); });
 function stepFont(dir){
@@ -3055,6 +3570,323 @@ async function checkAdb(){
 }
 $("adbGet").onclick = async () => { renderAdb(await api("/api/adb/download", {})); checkAdb(); };
 
+// ------------------------------------------------------------------ attempts
+let attDirty = false;
+const shotUrl = e => `/shot?session=${encodeURIComponent(e.session)}&name=${encodeURIComponent(e.shot)}`;
+$("dShot").onclick = () => window.open($("dShot").src, "_blank", "noopener");
+function setAttFilter(n){
+  attFilter = n; noise = null; noiseRange = null; attDirty = true;
+  rebuild(true); syncAttempts();
+}
+function syncAttempts(){
+  attDirty = false;
+  const sel = $("attSel");
+  sel.hidden = !attempts.size;
+  if(attempts.size){
+    const before = entries.some(e => !e.meta && !e.att);
+    sel.innerHTML = `<option value="">All attempts</option>` + (before ? `<option value="0">Outside the attempts</option>` : "") +
+      [...attempts.values()].map(a => `<option value="${a.n}">${esc(attName(a))}</option>`).join("");
+    sel.value = attFilter === null ? "" : String(attFilter);
+  }
+}
+$("attSel").onchange = () => setAttFilter($("attSel").value === "" ? null : +$("attSel").value);
+$("attNew").onclick = async () => {
+  try {
+    const j = await api("/api/attempt", {});
+    if(!j.ok){ toast(j.error); return; }
+    toast(`Attempt ${j.n} started`);
+  } catch { toast("Local server is not running. Start vr_log_inspector.py again."); }
+};
+function setResult(n, result){
+  const a = attempts.get(n); if(!a) return;
+  a.result = a.result === result ? "" : result;                   // pressing it again clears it
+  const mark = entryById(a.id);
+  if(mark && mark.sid !== undefined && session) api("/api/attempt/result", {n, result: a.result || "none"}).catch(() => {});
+  syncAttempts(); drawerDirty = true; renderDrawer(); scheduleRender(); scheduleGraph();
+}
+// errors and warnings that appear in failed attempts and never in an OK one
+function onlyInFailed(){
+  const ok = new Set(), bad = new Map();
+  for(const e of entries){
+    if(e.meta || e.head || !e.att || !"EFW".includes(e.lvl) || !e.msg.trim()) continue;
+    const r = attempts.get(e.att)?.result;
+    if(r === "ok") ok.add(noiseId(e));
+    else if(r === "failed" && appMatch(e) && !isIgnored(e)){
+      const c = bad.get(noiseId(e));
+      if(c){ c.n++; c.atts.add(e.att); } else bad.set(noiseId(e), {n: 1, e, atts: new Set([e.att])});
+    }
+  }
+  const rank = {F: 0, E: 1, W: 2};
+  return [...bad].filter(([k]) => !ok.has(k)).map(([, c]) => c).sort((a, b) => rank[a.e.lvl] - rank[b.e.lvl] || b.atts.size - a.atts.size || a.e.id - b.e.id);
+}
+function renderAttempts(note, list){
+  const all = [...attempts.values()], ok = all.some(a => a.result === "ok"), failed = all.some(a => a.result === "failed");
+  note.innerHTML = `<label class="chk" style="flex-basis:100%" title="The attempt covers exactly what's in the video, from the start of the recording to the end"><input type="checkbox" id="dwRecs" ${settings.recs ? "checked" : ""}> Headset recordings are an attempt</label>`;
+  note.innerHTML += all.length ? `<span>Tag each attempt as OK or Failed to compare them.</span>` : `<span>No attempts yet.</span>`;
+  if(!all.length){
+    list.innerHTML = `<div class="empty2">Press New attempt (or N) each time you try something, or start a screen recording in the headset: the attempt lasts as long as the recording. You can then look at one attempt on its own, and see which errors appear only in the ones that failed.</div>`;
+    return;
+  }
+  let html = all.map(a => `<div class="it${attFilter === a.n ? " cur" : ""}" tabindex="0" data-id="${a.id}">` +
+    `<div class="top"><b>${esc(tr(`Attempt ${a.n}`))}</b>${a.result ? `<span class="res ${a.result}">${a.result === "ok" ? "OK" : "Failed"}</span>` : ""}<span class="when">${esc(a.t)}</span>` +
+    `<span class="cnt">${a.issues ? `${a.issues} issue${a.issues === 1 ? "" : "s"}` : ""}</span></div>` +
+    (a.video ? `<div class="sub">${esc(["● " + tr(a.end ? "Recording" : "Recording now"), attLength(a), a.video].filter(Boolean).join(" · "))}</div>` : "") +
+    `<div class="acts"><button data-view="${a.n}" aria-pressed="${attFilter === a.n}">View only this one</button>` +
+    `<button data-res="ok" data-n="${a.n}" aria-pressed="${a.result === "ok"}">OK</button><button data-res="failed" data-n="${a.n}" aria-pressed="${a.result === "failed"}">Failed</button></div></div>`).join("");
+  if(ok && failed){
+    const diff = onlyInFailed();
+    html += `<div class="dh4">Only in the failed attempts</div>` + (diff.length ? diff.slice(0, 60).map(c =>
+      `<div class="it" tabindex="0" data-id="${c.e.id}"><div class="top"><span class="kb" style="color:var(--l-${c.e.lvl.toLowerCase()})">${c.e.lvl}</span><span>${esc(c.e.tag)}</span>` +
+      `<span class="when">${esc(tr(`Attempt ${[...c.atts].join(", ")}`))}</span>${c.n > 1 ? `<span class="cnt">×${fmt(c.n)}</span>` : ""}</div><div class="ttl">${esc(c.e.msg.slice(0, 220))}</div></div>`).join("")
+      : `<div class="empty2">Every error and warning of the failed attempts also appears in one that went well.</div>`);
+  }
+  list.innerHTML = html;
+}
+$("dwList").addEventListener("click", ev => {
+  const v = ev.target.closest("[data-view]"), r = ev.target.closest("[data-res]");
+  if(!v && !r) return;
+  ev.stopPropagation();
+  if(v) setAttFilter(attFilter === +v.dataset.view ? null : +v.dataset.view);
+  else setResult(+r.dataset.n, r.dataset.res);
+}, true);
+
+// ------------------------------------------------------------------ find without filtering
+// Looks through what's shown, including the hidden part of collapsed messages, without hiding anything.
+function openFind(){
+  $("findBar").hidden = false;
+  const sel = String(window.getSelection()).trim();
+  if(sel && !sel.includes("\n") && sel.length < 80) $("findIn").value = sel;
+  $("findIn").focus(); $("findIn").select(); runFind(true);
+}
+function closeFind(){
+  $("findBar").hidden = true; findTest = findRx = findId = null; findHits = []; findAt = -1;
+  scheduleRender(); vp_focus();
+}
+function scheduleFind(){ if(findTest && !findT) findT = setTimeout(() => { findT = null; collectHits(); showFindCount(); }, 400); }
+function collectHits(){
+  findHits = [];
+  if(!findTest) return;
+  for(const e of filtered){
+    if(e.meta) continue;
+    if(findTest(e)) findHits.push(e.id);
+    if(e.kids && settings.collapse && !expanded.has(e.id))
+      for(let j = e.id - entries[0].id + 1; entries[j] && entries[j].head === e; j++) if(findTest(entries[j])) findHits.push(entries[j].id);
+  }
+  findAt = findId === null ? -1 : findHits.indexOf(findId);
+}
+function showFindCount(){
+  const q = $("findIn").value.trim();
+  $("findCnt").textContent = !q || !findTest ? "" : !findHits.length ? "No matches" : findAt < 0 ? fmt(findHits.length) : `${fmt(findAt + 1)} / ${fmt(findHits.length)}`;
+  $("findIn").classList.toggle("bad", !!q && (!findTest || !findHits.length));
+}
+function runFind(jump){
+  const q = $("findIn").value.trim();
+  findTest = findRx = null; findId = null;
+  if(q){
+    const rx = /^\/(.+)\/([gimsuy]*)$/.exec(q);
+    try {
+      findTest = rx || /^(tag|pid):/i.test(q) ? compileToken(q) : (n => e => e.msg.toLowerCase().includes(n))(q.toLowerCase());
+      if(rx) findRx = new RegExp(rx[1], "gi");
+      else if(!/^(tag|pid):/i.test(q)) findRx = new RegExp(esc(q).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    } catch { findTest = findRx = null; }
+  }
+  collectHits();
+  if(jump && findHits.length){                                   // start from what's on screen
+    const top = filtered[Math.floor($("vp").scrollTop / ROW_H)], from = top ? orderOf(top.id) : 0;
+    let i = findHits.findIndex(id => id >= from); goHit(i < 0 ? 0 : i);
+  }
+  showFindCount(); scheduleRender();
+}
+function goHit(i){
+  findAt = i; findId = findHits[i];
+  const e = entryById(findId); if(!e) return;
+  if(e.head && settings.collapse && !expanded.has(e.head.id)){ $("follow").checked = false; expanded.add(e.head.id); rebuild(true); }
+  const row = filtered.findIndex(x => x.id === findId); if(row < 0) return;
+  const vp = $("vp"), y = row * ROW_H;
+  $("follow").checked = false; stickBottom = false; quietScroll();
+  $("spacer").style.height = (filtered.length * ROW_H) + "px";
+  if(y < vp.scrollTop + ROW_H || y > vp.scrollTop + vp.clientHeight - 3 * ROW_H) vp.scrollTop = Math.max(0, y - vp.clientHeight * 0.35);
+  scheduleRender();
+}
+function stepFind(dir){
+  if(!findHits.length){ showFindCount(); return; }
+  goHit((findAt + dir + findHits.length) % findHits.length); showFindCount();
+}
+let findTyping;
+$("findIn").addEventListener("input", () => { clearTimeout(findTyping); findTyping = setTimeout(() => runFind(true), 180); });
+$("findBar").addEventListener("keydown", ev => {
+  if(ev.key === "Enter" && ev.target.id === "findIn"){ ev.preventDefault(); stepFind(ev.shiftKey ? -1 : 1); }
+  else if(ev.key === "Escape"){ ev.preventDefault(); ev.stopPropagation(); closeFind(); }
+});
+$("findNext").onclick = () => stepFind(1); $("findPrev").onclick = () => stepFind(-1); $("findClose").onclick = closeFind;
+
+// ------------------------------------------------------------------ right-click menu
+let ctxActs = [];
+function closeCtx(){ if(!$("ctx").hidden){ $("ctx").hidden = true; ctxActs = []; } }
+function openCtx(x, y, e){
+  const many = selected.has(e.id) && selected.size > 1, items = [];
+  const add = (label, key, run) => items.push([label, key, run]), line = () => items.push(null);
+  if(many){
+    add(`Copy ${fmt(selected.size)} lines`, "Ctrl+C", () => { const l = entries.filter(v => selected.has(v.id)); copy(withRest(l).map(v => v.raw).join("\n")); toast(`Copied ${fmt(l.length)} lines`); });
+    add("Export the selected lines", "", () => { $("expScope").value = "selected"; $("export").click(); });
+    add("Clear selection", "Esc", () => $("selNone").click());
+  } else {
+    add("Copy line", "Ctrl+C", () => $("dCopy").click());
+    if(!e.meta) add("Copy only the message", "", () => { copy(wholeText(e)); toast("Message copied"); });
+  }
+  line();
+  if(e.meta !== "end") add(bookmarks.has(e.id) ? "Remove bookmark" : "Bookmark", "B", () => toggleBookmark(e.id));
+  add("Show in context", "Enter", () => showInContext(e.id));
+  const h = e.head || e;
+  if(h.kids && settings.collapse) add(expanded.has(h.id) ? "Collapse message" : "Expand message", expanded.has(h.id) ? "←" : "→", () => toggleMessage(h.id));
+  if(!e.meta){
+    line();
+    if(e.tag) add("Show only this tag", "", () => $("dOnlyTag").click());
+    if(e.pid) add("Show only this process", "", () => { $("search").value = "pid:" + e.pid; onSearch(); });
+    if(h.msg.trim()) add("Ignore this message", "", () => addIgnore(noisePattern(h)));
+    if(e.tag) add("Ignore this tag", "", () => addIgnore("tag:" + e.tag));
+  }
+  if(e.att && attempts.has(e.att)){
+    line();
+    if(attFilter === null) add("View only this attempt", "", () => setAttFilter(e.att)); else add("View all attempts", "", () => setAttFilter(null));
+  }
+  ctxActs = items.filter(Boolean).map(i => i[2]);
+  let n = 0; const m = $("ctx");
+  m.innerHTML = items.map(i => i ? `<button role="menuitem" data-a="${n++}"><span>${esc(i[0])}</span><kbd>${esc(i[1])}</kbd></button>` : "<hr>").join("");
+  m.hidden = false;
+  m.style.left = Math.max(4, Math.min(x, innerWidth - m.offsetWidth - 6)) + "px";
+  m.style.top = Math.max(4, Math.min(y, innerHeight - m.offsetHeight - 6)) + "px";
+  m.querySelector("button").focus({preventScroll: true});
+}
+$("vp").addEventListener("contextmenu", ev => {
+  const row = ev.target.closest(".row");
+  let e = row && filtered[+row.dataset.i], x = ev.clientX, y = ev.clientY;
+  if(!row && ev.button !== 2 && focusId !== null){                // the keyboard's menu key, on the current line
+    e = entryById(focusId); const el = document.querySelector(".row.focus"), r = (el || $("vp")).getBoundingClientRect(); x = r.left + 120; y = r.bottom;
+  }
+  if(!e) return;
+  ev.preventDefault();
+  if(e.id !== focusId){ setFocus(e.id); scheduleRender(); }
+  openCtx(x, y, e);
+});
+$("ctx").addEventListener("click", ev => { const b = ev.target.closest("[data-a]"); if(!b) return; const run = ctxActs[+b.dataset.a]; closeCtx(); vp_focus(); run(); });
+$("ctx").addEventListener("contextmenu", ev => ev.preventDefault());
+$("ctx").addEventListener("keydown", ev => {
+  ev.stopPropagation();
+  const all = [...$("ctx").querySelectorAll("button")], i = all.indexOf(document.activeElement);
+  if(ev.key === "ArrowDown" || ev.key === "ArrowUp"){ ev.preventDefault(); all[(i + (ev.key === "ArrowDown" ? 1 : -1) + all.length) % all.length].focus(); }
+  else if(ev.key === "Escape" || ev.key === "Tab"){ ev.preventDefault(); closeCtx(); vp_focus(); }
+});
+document.addEventListener("pointerdown", ev => { if(!ev.target.closest("#ctx")) closeCtx(); }, true);
+$("vp").addEventListener("wheel", closeCtx, {passive: true});
+window.addEventListener("blur", closeCtx); window.addEventListener("resize", closeCtx);
+
+// ------------------------------------------------------------------ activity graph
+// Messages per second of what's shown. Long pauses are shortened, so a gap doesn't flatten the rest.
+const NOISE_HUES = [190, 265, 45, 330, 150];
+const noiseColor = i => `hsl(${NOISE_HUES[i]} var(--tag-s) var(--tag-l))`;
+const clock = s => [Math.floor(s % 86400 / 3600), Math.floor(s % 3600 / 60), s % 60].map(x => String(x).padStart(2, "0")).join(":");
+let graphT = null, graphData = null, dragSel = null;
+function scheduleGraph(){ if(!graphT) graphT = setTimeout(() => { graphT = null; drawGraph(); }, 400); }
+function nearest(arr, v){                               // index of the last value <= v
+  let a = 0, b = arr.length - 1;
+  while(a < b){ const m = (a + b + 1) >> 1; if(arr[m] <= v) a = m; else b = m - 1; }
+  return a;
+}
+function drawGraph(){
+  const box = $("graph");
+  const byNoise = !$("drawer").hidden && drawerTab === "noise" && noise;
+  const colour = new Map(); if(byNoise) noise.top.slice(0, NOISE_HUES.length).forEach((c, i) => colour.set(c.key, i));
+  const secs = new Map();
+  for(const e of filtered){
+    if(e.meta || e.head || e.s === null) continue;
+    let c = secs.get(e.s); if(!c) secs.set(e.s, c = {n: 0, bad: 0, by: null});
+    c.n++;
+    if(e.lvl === "E" || e.lvl === "F") c.bad++;
+    if(byNoise){ const i = colour.get(noiseId(e)); if(i !== undefined){ c.by = c.by || [0, 0, 0, 0, 0]; c.by[i]++; } }
+  }
+  box.hidden = !settings.graph || secs.size < 2;
+  if(box.hidden){ graphData = null; return; }
+  const list = [...secs.keys()].sort((a, b) => a - b), pos = [0];
+  for(let i = 1; i < list.length; i++) pos.push(pos[i - 1] + Math.min(list[i] - list[i - 1], 5));
+  const span = pos[pos.length - 1] + 1;
+  const cv = $("graphCv"), W = box.clientWidth, H = box.clientHeight, dpr = window.devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext("2d"); g.scale(dpr, dpr);
+  const css = getComputedStyle(document.documentElement), v = n => css.getPropertyValue(n).trim();
+  const paint = c => c.replace(/var\((--[\w-]+)\)/g, (_, n) => v(n));
+  const top = 14, step = Math.max(3, W / span), bins = Math.ceil(W / step), bars = Array.from({length: bins}, () => ({n: 0, bad: 0, by: [0, 0, 0, 0, 0]}));
+  list.forEach((s, i) => {
+    const b = bars[Math.min(bins - 1, Math.floor(pos[i] / span * W / step))], c = secs.get(s);
+    b.n += c.n; b.bad += c.bad; if(c.by) c.by.forEach((n, k) => b.by[k] += n);
+  });
+  const max = Math.max(...bars.map(b => b.n), 1), hOf = n => n ? Math.max(1, n / max * (H - top - 2)) : 0;
+  const X = s => { const i = nearest(list, s); return Math.min(W - 1, (pos[i] + (s > list[i] ? Math.min(s - list[i], 5) : 0)) / span * W); };
+  const range = dragSel || noiseRange;
+  if(range){ g.fillStyle = v("--focus"); const a = X(range[0]), b = X(range[1] + 1); g.fillRect(a, 0, Math.max(3, b - a), H); }
+  bars.forEach((b, i) => {
+    let y = H; const x = i * step, w = Math.max(1, step - 1);
+    const put = (n, c) => { const h = n / (b.n || 1) * hOf(b.n); g.fillStyle = c; g.fillRect(x, y - h, w, h); y -= h; };
+    if(byNoise){ b.by.forEach((n, k) => { if(n) put(n, paint(noiseColor(k))); }); put(b.n - b.by.reduce((p, q) => p + q, 0), v("--l-v")); }
+    else { put(b.bad, v("--l-e")); put(b.n - b.bad, v("--l-v")); }
+  });
+  g.font = "600 10px " + (v("--ui") || "sans-serif"); g.textBaseline = "top";
+  for(const a of attempts.values()){                     // where each attempt starts
+    if(a.s === null || (attFilter !== null && a.n !== attFilter)) continue;
+    const x = X(a.s); g.fillStyle = a.result === "failed" ? v("--l-e") : a.result === "ok" ? v("--ok") : v("--accent");
+    g.fillRect(x, 0, 1.5, H); g.fillText(String(a.n), x + 4, 2);
+    if(a.end && a.end.s !== null){ const z = Math.max(x + 2, X(a.end.s)); g.fillRect(x, 0, z - x, 1.5); g.fillRect(z - 1.5, 0, 1.5, H); }
+  }
+  visibleIssues().forEach(it => {                        // issues: triangles on top
+    const e = entryById(it.entryId); if(!e || e.s === null) return;
+    const x = X(e.s) + step / 2; g.fillStyle = v("--l-e");
+    g.beginPath(); g.moveTo(x - 4, 3); g.lineTo(x + 4, 3); g.lineTo(x, 10); g.fill();
+  });
+  entries.forEach(e => {                                 // marked moments: flags
+    if((e.meta !== "moment" && !e.qa) || e.s === null || !attOk(e)) return;
+    const x = X(e.s) + step / 2; g.fillStyle = v("--accent"); g.fillRect(x, 0, 1.5, H); g.fillRect(x, 0, 8, 6);
+  });
+  graphData = {list, pos, span, secs, W};
+}
+function graphSec(ev){
+  const {list, pos, span} = graphData, r = $("graphCv").getBoundingClientRect();
+  const p = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * span;
+  return list[nearest(pos, p)];
+}
+$("graph").addEventListener("pointerdown", ev => {
+  if(!graphData) return;
+  $("graph").setPointerCapture(ev.pointerId);
+  $("graph").dataset.x = ev.clientX; const s = graphSec(ev); dragSel = [s, s]; dragSel.from = s;
+});
+$("graph").addEventListener("pointermove", ev => {
+  if(!graphData) return;
+  const s = graphSec(ev);
+  if(!dragSel){ const c = graphData.secs.get(s); $("graphCv").title = `${clock(s)} · ${c ? fmt(c.n) : 0} messages`; return; }
+  const next = [Math.min(dragSel.from, s), Math.max(dragSel.from, s)]; next.from = dragSel.from;
+  if(next[0] !== dragSel[0] || next[1] !== dragSel[1]){ dragSel = next; drawGraph(); }
+});
+$("graph").addEventListener("pointerup", ev => {
+  if(!dragSel) return;
+  const sel = dragSel; dragSel = null;
+  if(Math.abs(ev.clientX - +$("graph").dataset.x) < 6){   // a click: go to that moment
+    const e = filtered.find(x => x.s !== null && !x.meta && x.s >= sel.from);
+    if(e) scrollToEntry(e.id, 0.2);
+    drawGraph(); return;
+  }
+  noiseRange = [sel[0], sel[1]]; noise = null; openDrawer("noise"); drawGraph();
+});
+$("graph").addEventListener("pointercancel", () => { dragSel = null; scheduleGraph(); });
+new ResizeObserver(scheduleGraph).observe($("graph"));
+
+$("optCollapse").addEventListener("change", () => { settings.collapse = $("optCollapse").checked; expanded.clear(); save(); rebuild(true); });
+
+// ------------------------------------------------------------------ language selector
+$("langSeg").querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.lang === (settings.lang || "auto")));
+$("langSeg").addEventListener("click", ev => {
+  const b = ev.target.closest("button"); if(!b || b.dataset.lang === (settings.lang || "auto")) return;
+  settings.lang = b.dataset.lang; save(); location.reload();     // a fresh page is the cleanest way to switch
+});
+
 // ------------------------------------------------------------------ init
 $("appsOn").checked = settings.appsOn; $("appFollow").checked = settings.appFollow; $("appMention").checked = settings.appMention;
 compileApps(); renderApps(); applySide(); applyAppearance();
@@ -3066,10 +3898,445 @@ compileRules(); compileIgnore(); compileSearch();
 buildToggles(); renderChips(); recount(); updateCounts();
 onToggle($("cats"), catOn, "cats"); onToggle($("levels"), levelOn, "levels");
 checkAdb(); refreshDevices(); poll(); setTimeout(offerRecovery, 1200);
+sendMarks();
+if(DICT) trNode(document.body);
+document.documentElement.classList.remove("i18n-pending");
 </script>
 </body>
 </html>
 """
 
+def build_page():
+    data = json.dumps(ES_TEXT, ensure_ascii=False).replace("</", "<\\/")
+    return PAGE.replace("__VERSION__", TOOL_VERSION).replace("__I18N_ES__", "const ES_TEXT = " + data + ";")
+
+
+# Spanish interface. Keys are the English texts exactly as shown; {0}, {1}… stand for the parts that vary.
+ES_TEXT = {
+# ---- header and capture
+"Headset": "Visor",
+"adb unavailable": "adb no disponible",
+"No headset found": "No se encuentra ningún visor",
+"Rescan connected headsets": "Volver a buscar visores conectados",
+"Rescan": "Buscar visores",
+"Use headsets over Wi-Fi, without a cable": "Usar visores por Wi-Fi, sin cable",
+"Which logcat buffers to read": "Qué buffers de logcat leer",
+"all buffers": "todos los buffers",
+"device default": "los del visor por defecto",
+"Runs 'adb logcat -c' before capturing so you only see new logs": "Ejecuta 'adb logcat -c' antes de capturar para ver solo los logs nuevos",
+"Clear device log first": "Borrar antes el log del visor",
+"Start": "Iniciar",
+"Stop": "Detener",
+"Restart": "Reiniciar",
+"Not capturing. Pick a headset and press Start.": "Sin capturar. Elige un visor y pulsa Iniciar.",
+"Stopped.": "Detenido.",
+"Capturing from {0}": "Capturando de {0}",
+"Text size": "Tamaño del texto",
+"Smaller text": "Texto más pequeño",
+"Larger text": "Texto más grande",
+"Theme, text size and display options": "Tema, tamaño del texto y opciones de visualización",
+"Appearance": "Apariencia",
+"Connecting to local server…": "Conectando con el servidor local…",
+"Local server is not running. Start vr_log_inspector.py again.": "El servidor local no está en marcha. Vuelve a abrir la herramienta.",
+"Local server stopped. Run vr_log_inspector.py again to keep capturing.": "El servidor local se ha detenido. Vuelve a abrir la herramienta para seguir capturando.",
+"Restarting with the new version…": "Reiniciando con la nueva versión…",
+"Put on the headset and accept the USB debugging prompt, then Rescan.": "Ponte el visor y acepta el aviso de depuración USB, y después pulsa Buscar visores.",
+# ---- reconnection and adb (server)
+"Waiting for the headset… ({0} s).": "Esperando al visor… ({0} s).",
+"Connection lost. Reconnecting… ({0} s).": "Conexión perdida. Reconectando… ({0} s).",
+"Press Stop to give up.": "Pulsa Detener para dejar de esperar.",
+"Connection lost.": "Conexión perdida.",
+"Reconnecting… ({0} s).": "Reconectando… ({0} s).",
+"Put on the headset and accept the USB debugging prompt.": "Ponte el visor y acepta el aviso de depuración USB.",
+"The headset is offline: unplug the cable and plug it in again.": "El visor está desconectado (offline): desenchufa el cable y vuelve a enchufarlo.",
+"More than one headset is connected: pick one in the list.": "Hay más de un visor conectado: elige uno en la lista.",
+"The headset isn't reachable (cable, sleep or Wi-Fi).": "No se puede contactar con el visor (cable, reposo o Wi-Fi).",
+"Another program keeps restarting adb with a different version, which cuts the connection: often PICO Developer Center, Meta Quest Developer Hub, SideQuest or Android Studio.": "Otro programa reinicia adb con otra versión una y otra vez, y eso corta la conexión: suele ser PICO Developer Center, Meta Quest Developer Hub, SideQuest o Android Studio.",
+"Close it, or start VR Log Inspector with --adb pointing to that program's adb.": "Ciérralo, o abre VR Log Inspector con --adb apuntando al adb de ese programa.",
+"Capturing from {0} Another program keeps restarting adb with a different version, which cuts the connection: often PICO Developer Center, Meta Quest Developer Hub, SideQuest or Android Studio. Close it, or start VR Log Inspector with --adb pointing to that program's adb.": "Capturando de {0}. Otro programa reinicia adb con otra versión una y otra vez, y eso corta la conexión: suele ser PICO Developer Center, Meta Quest Developer Hub, SideQuest o Android Studio. Ciérralo, o abre VR Log Inspector con --adb apuntando al adb de ese programa.",
+"adb isn't installed yet. Use the Download adb button at the top of the page.": "adb aún no está instalado. Usa el botón Descargar adb de la parte superior de la página.",
+"adb not found ('{0}'). Install platform-tools or pass --adb.": "No se encuentra adb ('{0}'). Instala platform-tools o usa --adb.",
+"The adb given with --adb doesn't exist: {0}": "El adb indicado con --adb no existe: {0}",
+# ---- adb download bar
+"adb isn't installed.": "adb no está instalado.",
+"VR Log Inspector needs Google's Android platform-tools to talk to the headset.": "VR Log Inspector necesita las Android platform-tools de Google para comunicarse con el visor.",
+"It's saved in a": "Se guarda en una carpeta",
+"folder next to this tool: no admin rights or PATH changes. Downloading means you accept the": "junto a esta herramienta: sin permisos de administrador ni cambios en el PATH. Al descargarlo aceptas los",
+"platform-tools terms": "términos de platform-tools",
+". Already have adb somewhere? Start the tool with": ". ¿Ya tienes adb en otro sitio? Abre la herramienta con",
+"Download adb": "Descargar adb",
+"Try again": "Reintentar",
+"Connecting to Google…": "Conectando con Google…",
+"Downloading adb…": "Descargando adb…",
+"Unpacking…": "Descomprimiendo…",
+"{0} of {1} MB": "{0} de {1} MB",
+"{0} MB": "{0} MB",
+"adb is ready.": "adb está listo.",
+"Connect the headset and pick it in the list.": "Conecta el visor y elígelo en la lista.",
+"Couldn't download adb: {0}.": "No se ha podido descargar adb: {0}.",
+"the downloaded file doesn't contain adb": "el archivo descargado no contiene adb",
+"unexpected file path inside the download": "hay una ruta de archivo inesperada dentro de la descarga",
+"adb was downloaded but doesn't start: {0}": "adb se ha descargado pero no arranca: {0}",
+"{0}. On macOS, run 'Install Certificates.command' from your Python folder (Applications > Python 3.x) and try again": "{0}. En macOS, ejecuta 'Install Certificates.command' desde la carpeta de Python (Aplicaciones > Python 3.x) y vuelve a intentarlo",
+"You can also download platform-tools yourself from": "También puedes descargar platform-tools tú mismo desde la",
+"Google's page": "página de Google",
+", unzip it next to this tool and restart it.": ", descomprimirlo junto a esta herramienta y volver a abrirla.",
+# ---- Wi-Fi panel
+"Wi-Fi headsets": "Visores por Wi-Fi",
+"Use a headset without the cable. The cable is needed once to switch Wi-Fi debugging on, and again after the headset restarts. The PC and the headset must be on the same network.": "Usa un visor sin cable. El cable hace falta una vez para activar la depuración por Wi-Fi, y otra vez después de cada reinicio del visor. El ordenador y el visor tienen que estar en la misma red.",
+"Connected by cable": "Conectados por cable",
+"Known headsets": "Visores conocidos",
+"Connect by IP": "Conectar por IP",
+"Connect": "Conectar",
+"Connecting…": "Conectando…",
+"Use": "Usar",
+"Switch to Wi-Fi": "Pasar a Wi-Fi",
+"Switching…": "Pasando a Wi-Fi…",
+"The headset shows its IP in its Wi-Fi settings, under the network it's connected to.": "El visor muestra su IP en sus ajustes de Wi-Fi, dentro de la red a la que está conectado.",
+"Plug a headset in with the cable to switch it to Wi-Fi.": "Conecta un visor por cable para pasarlo a Wi-Fi.",
+"Headsets you switch to Wi-Fi appear here, so next time you can connect without the cable.": "Aquí aparecen los visores que pases a Wi-Fi, para conectarlos sin cable la próxima vez.",
+"Wi-Fi ready, you can unplug it": "Wi-Fi listo, ya puedes desenchufarlo",
+"connected": "conectado",
+"not connected": "no conectado",
+"{0} · not connected": "{0} · no conectado",
+"Forget this headset": "Olvidar este visor",
+"Forget {0}": "Olvidar {0}",
+"Using the headset over Wi-Fi.": "Usando el visor por Wi-Fi.",
+"The cable was unplugged: the capture continues over Wi-Fi.": "Se ha desenchufado el cable: la captura sigue por Wi-Fi.",
+"Continuing over the cable.": "Siguiendo por cable.",
+"This headset is already connected over Wi-Fi.": "Este visor ya está conectado por Wi-Fi.",
+"The headset isn't connected to a Wi-Fi network. Connect it to Wi-Fi in its settings and try again.": "El visor no está conectado a ninguna red Wi-Fi. Conéctalo a la Wi-Fi en sus ajustes y vuelve a intentarlo.",
+"Couldn't switch the headset to Wi-Fi mode: {0}": "No se ha podido pasar el visor a modo Wi-Fi: {0}",
+"The headset is in Wi-Fi mode at {0}, but this PC can't reach it ({1}).": "El visor está en modo Wi-Fi en {0}, pero este ordenador no llega a él ({1}).",
+"The PC and the headset must be on the same network; some guest or corporate Wi-Fi networks keep devices apart.": "El ordenador y el visor tienen que estar en la misma red; algunas redes Wi-Fi de invitados o de empresa aíslan los dispositivos entre sí.",
+"Connected over Wi-Fi at {0}. You can unplug the cable.": "Conectado por Wi-Fi en {0}. Ya puedes desenchufar el cable.",
+"Connected at {0}: put on the headset and accept the debugging prompt.": "Conectado en {0}: ponte el visor y acepta el aviso de depuración.",
+"Enter the headset IP, e.g. 192.168.1.40": "Escribe la IP del visor, por ejemplo 192.168.1.40",
+"Couldn't connect to {0}: {1}. If the headset was restarted, plug it in once and use Switch to Wi-Fi again.": "No se ha podido conectar a {0}: {1}. Si el visor se ha reiniciado, conéctalo una vez por cable y vuelve a usar Pasar a Wi-Fi.",
+"Couldn't connect to {0}: . If the headset was restarted, plug it in once and use Switch to Wi-Fi again.": "No se ha podido conectar a {0}. Si el visor se ha reiniciado, conéctalo una vez por cable y vuelve a usar Pasar a Wi-Fi.",
+"Connected to {0}.": "Conectado a {0}.",
+"Connected to {0}: put on the headset and accept the debugging prompt.": "Conectado a {0}: ponte el visor y acepta el aviso de depuración.",
+"Connected to {0} at {1}.": "Conectado a {0} en {1}.",
+"Connected: put on the headset and accept the debugging prompt.": "Conectado: ponte el visor y acepta el aviso de depuración.",
+"The headset changed its IP to {0}. Found it and connected.": "El visor ha cambiado su IP a {0}. Lo he encontrado y me he conectado.",
+"Couldn't find {0} on this network. If it was restarted, plug it in with the cable and use Switch to Wi-Fi again. The PC and the headset must be on the same network.": "No encuentro {0} en esta red. Si se ha reiniciado, conéctalo por cable y vuelve a usar Pasar a Wi-Fi. El ordenador y el visor tienen que estar en la misma red.",
+"the headset": "el visor",
+"That headset is no longer in the list.": "Ese visor ya no está en la lista.",
+"This PC doesn't seem to be on a local network.": "Este ordenador no parece estar en una red local.",
+# ---- Appearance
+"Theme": "Tema",
+"Graphite": "Grafito",
+"Graphite light": "Grafito claro",
+"Match system": "Según el sistema",
+"Midnight": "Medianoche",
+"Daylight": "Día",
+"High contrast": "Alto contraste",
+"Reset": "Restablecer",
+"Log list": "Lista del log",
+"Give each tag its own colour": "Dar a cada tag su propio color",
+"Highlight warning and error rows": "Resaltar las filas de avisos y errores",
+"Alternate row shading": "Sombrear filas alternas",
+"Language": "Idioma",
+"Automatic": "Automático",
+"Row height": "Altura de fila",
+"Compact": "Compacta",
+"Roomy": "Amplia",
+"Text size {0}": "Tamaño del texto {0}",
+"Check for updates": "Buscar actualizaciones",
+"Checking for updates…": "Buscando actualizaciones…",
+"You have the latest version.": "Tienes la última versión.",
+"Version {0} is available.": "La versión {0} está disponible.",
+"This copy has no update.json, so it can't look for new versions. Copies downloaded from the GitHub releases update themselves.": "Esta copia no tiene update.json, así que no puede buscar versiones nuevas. Las copias descargadas de las Releases de GitHub se actualizan solas.",
+"Couldn't check for updates: {0}": "No se han podido buscar actualizaciones: {0}",
+"HTTP {0} from {1}": "HTTP {0} desde {1}",
+"GitHub refused the request: the repo is private or the token is missing, wrong or expired (HTTP {0})": "GitHub ha rechazado la petición: el repo es privado o falta el token, o es incorrecto o ha caducado (HTTP {0})",
+"the release {0} doesn't contain {1}": "la Release {0} no contiene {1}",
+"no VR Log Inspector release with latest.json in {0}": "no hay ninguna Release de VR Log Inspector con latest.json en {0}",
+"too many redirects": "demasiadas redirecciones",
+"the download is damaged (checksum doesn't match). Nothing was changed": "la descarga está dañada (el checksum no coincide). No se ha cambiado nada",
+"the package doesn't contain vr_log_inspector.py": "el paquete no contiene vr_log_inspector.py",
+"the package version doesn't match the announced one": "la versión del paquete no coincide con la anunciada",
+"timed out": "se ha agotado el tiempo de espera",
+# ---- update bar
+"What's new": "Novedades",
+"Update now": "Actualizar ahora",
+"Later": "Más tarde",
+"VR Log Inspector {0} is available": "VR Log Inspector {0} está disponible",
+"You have {0}. Updating restarts the tool; the capture carries on by itself.": "Tienes la {0}. Al actualizar, la herramienta se reinicia y la captura continúa sola.",
+"Downloading the update…": "Descargando la actualización…",
+"Installing…": "Instalando…",
+"Updated to {0}. Restarting…": "Actualizada a la {0}. Reiniciando…",
+"The page reloads by itself in a few seconds.": "La página se recargará sola en unos segundos.",
+"Update failed: {0}": "La actualización ha fallado: {0}",
+"Update failed: the download is damaged (checksum doesn't match). Nothing was changed": "La actualización ha fallado: la descarga está dañada (el checksum no coincide). No se ha cambiado nada",
+"Couldn't write the new version: this folder is read-only. Move VR Log Inspector to a folder you can write to, or update it by hand.": "No se ha podido escribir la nueva versión: esta carpeta es de solo lectura. Mueve VR Log Inspector a una carpeta en la que puedas escribir, o actualízala a mano.",
+# ---- recovery
+"Open it": "Abrirla",
+"Dismiss": "Descartar",
+"Recover your last session?": "¿Recuperar tu última sesión?",
+"{0}, started {1}, {2} lines, last saved {3}. Bookmarks and notes come back too.": "{0}, empezada el {1}, {2} líneas, guardada por última vez {3}. También vuelven los marcadores y sus notas.",
+"just now": "ahora mismo",
+"{0} min ago": "hace {0} min",
+"{0} h ago": "hace {0} h",
+"{0} d ago": "hace {0} d",
+"Recent sessions": "Sesiones recientes",
+"Every capture is saved automatically, so closing the tool, a crash or an update doesn't lose it.": "Cada captura se guarda sola, así que no se pierde al cerrar la herramienta, por un cuelgue o por una actualización.",
+"No saved sessions yet.": "Aún no hay sesiones guardadas.",
+"{0} lines · updated {1}": "{0} líneas · actualizada {1}",
+"Open": "Abrir",
+"open": "abierta",
+"Session opened. Press Start to keep adding to it.": "Sesión abierta. Pulsa Iniciar para seguir añadiendo líneas.",
+"Stop the capture before opening a saved session.": "Detén la captura antes de abrir una sesión guardada.",
+"That session no longer exists.": "Esa sesión ya no existe.",
+# ---- sidebar
+"Apps": "Apps",
+"Only show logs from these apps": "Mostrar solo los logs de estas apps",
+"Add": "Añadir",
+"Add the app open in the headset": "Añadir la app abierta en el visor",
+"If a watched app launches another one (e.g. a platform opening a module), it is added automatically": "Si una app vigilada abre otra (por ejemplo, una plataforma que abre un módulo), se añade sola",
+"Also watch apps they launch": "Vigilar también las apps que abran",
+"Lines written by the system about these apps: process start and death, crashes reported by the system, ANRs": "Líneas que escribe el sistema sobre estas apps: arranque y cierre del proceso, crashes que reporta el sistema y ANR",
+"Include system lines that mention them": "Incluir las líneas del sistema que las mencionan",
+"The green dot means the app is running. Click a name to pause it.": "El punto verde indica que la app se está ejecutando. Haz clic en un nombre para pausarlo.",
+"No apps selected: every process is shown.": "Ninguna app elegida: se muestran todos los procesos.",
+"Running": "En ejecución",
+"Not running": "No se está ejecutando",
+"Click to pause / resume": "Clic para pausar o reanudar",
+"Added automatically: launched by {0}": "Añadida sola: la abrió {0}",
+"Remove": "Quitar",
+"Remove {0}": "Quitar {0}",
+"Showing logs from {0}": "Mostrando los logs de {0}",
+"Now also watching {0} (launched by {1})": "Vigilando también {0} (la abrió {1})",
+"{0} is already in the list": "{0} ya está en la lista",
+"That doesn't look like a package name, e.g. com.company.app": "Eso no parece un nombre de paquete (por ejemplo, com.empresa.app)",
+"Couldn't detect the open app. Open it in the headset and try again.": "No se ha podido detectar la app abierta. Ábrela en el visor y vuelve a intentarlo.",
+"Search": "Buscar",
+"e.g. NullReference  tag:Unity  -shader": "p. ej. NullReference  tag:Unity  -shader",
+"Words must all match.": "Tienen que coincidir todas las palabras.",
+"matches a tag (": "busca un tag (",
+"wildcard),": "como comodín),",
+"a process,": "un proceso,",
+"excludes,": "excluye y",
+"works too.": "también funciona.",
+"Source": "Origen",
+"XR runtime": "Runtime XR",
+"System": "Sistema",
+"Level": "Nivel",
+"Verbose": "Verbose (detalle)",
+"Debug": "Debug (depuración)",
+"Info": "Info (información)",
+"Warn": "Warn (aviso)",
+"Error": "Error",
+"Fatal": "Fatal",
+"Alt-click a source or level to show only that one.": "Alt+clic en un origen o nivel para mostrar solo ese.",
+"Ignore lines containing": "Ignorar líneas que contengan",
+"keyword, tag:Name or /regex/": "palabra, tag:Nombre o /regex/",
+"Apply ignore list": "Aplicar la lista de ignorar",
+"Hide lines with an empty message": "Ocultar líneas con el mensaje vacío",
+"Ignoring a message also hides the rest of it (stack trace and blank lines). Click a keyword to pause it without deleting. The list is saved in this browser.": "Al ignorar un mensaje se oculta también el resto (traza y líneas en blanco). Haz clic en una palabra para pausarla sin borrarla. La lista se guarda en este navegador.",
+"Ignoring \"{0}\"": "Ignorando «{0}»",
+"Invalid regex": "Expresión regular no válida",
+"Which tags count as Unity / XR runtime": "Qué tags cuentan como Unity / Runtime XR",
+"Unity tags": "Tags de Unity",
+"XR runtime tags (Meta, Pico, OpenXR)": "Tags del runtime XR (Meta, Pico, OpenXR)",
+"Comma separated, case-insensitive,": "Separados por comas, sin distinguir mayúsculas,",
+"wildcard. Everything else is System.": "como comodín. El resto cuenta como Sistema.",
+"Reset to defaults": "Volver a los valores por defecto",
+"Open a saved log": "Abrir un log guardado",
+"Drop a .txt / .log file here or": "Arrastra aquí un archivo .txt o .log, o",
+"choose a file": "elige un archivo",
+"Loaded {0} lines from {1}": "Cargadas {0} líneas de {1}",
+# ---- log toolbar
+"shown of {0} · {1} ignored ·": "mostradas de {0} · {1} ignoradas ·",
+"selected": "seleccionadas",
+"{0} app": "{0} app",
+"{0} apps": "{0} apps",
+"Restore the search you had before jumping": "Recuperar la búsqueda que tenías antes de saltar",
+"Back to search “{0}”": "Volver a la búsqueda «{0}»",
+"Select every line currently shown (Ctrl+A)": "Seleccionar todas las líneas visibles (Ctrl+A)",
+"Select shown": "Seleccionar visibles",
+"Clear selection": "Quitar selección",
+"What to export": "Qué exportar",
+"Selected lines": "Líneas seleccionadas",
+"All shown lines": "Todas las líneas visibles",
+"Bookmarked lines": "Líneas con marcador",
+"Everything captured": "Todo lo capturado",
+"File format": "Formato del archivo",
+".log (raw logcat)": ".log (logcat original)",
+"Export": "Exportar",
+"Exported {0} lines": "Exportadas {0} líneas",
+"No lines selected. Tick lines first, or choose “All shown lines”.": "No hay líneas seleccionadas. Marca antes alguna línea o elige «Todas las líneas visibles».",
+"Nothing to export yet.": "Aún no hay nada que exportar.",
+"Copy a summary for a bug report: device, app versions, issues found and bookmarked lines": "Copiar un resumen para el bug: visor, versiones de las apps, problemas detectados y líneas con marcador",
+"Copy bug summary": "Copiar resumen del bug",
+"Bug summary copied. Paste it into the bug.": "Resumen copiado. Pégalo en el bug.",
+"Nothing captured yet.": "Aún no se ha capturado nada.",
+"Couldn't copy to the clipboard.": "No se ha podido copiar al portapapeles.",
+"Keep the newest line in view. It turns off when you scroll up or jump to a line; press End or the Latest button to turn it back on.": "Mantiene a la vista la línea más reciente. Se desactiva al subir o al saltar a una línea; pulsa Fin o el botón Últimas para reactivarlo.",
+"Auto-scroll": "Desplazamiento automático",
+"Clear the lines in this viewer": "Borrar las líneas de esta vista",
+"Clear": "Borrar",
+"Show or hide the filter panel": "Mostrar u ocultar el panel de filtros",
+"Hide filters": "Ocultar filtros",
+"Show filters": "Mostrar filtros",
+"Crashes, ANRs, exceptions and other problems found in the log (F8 next, Shift+F8 previous)": "Crashes, ANR, excepciones y otros problemas encontrados en el log (F8 siguiente, Mayús+F8 anterior)",
+"Issues": "Problemas",
+"Lines you bookmarked (B to bookmark, F2 next, Shift+F2 previous)": "Líneas con marcador (B para marcar, F2 siguiente, Mayús+F2 anterior)",
+"Bookmarks": "Marcadores",
+"Time": "Hora",
+"Tag": "Tag",
+"Message": "Mensaje",
+"Go to the newest line and turn auto-scroll back on (End)": "Ir a la línea más reciente y reactivar el desplazamiento automático (Fin)",
+"↓ Latest": "↓ Últimas",
+"{0} new": "{0} nuevas",
+"Connect your headset over USB (or Wi-Fi adb), pick it above and press Start. You can also drop a saved logcat file on the left.": "Conecta el visor por USB (o por Wi-Fi), elígelo arriba y pulsa Iniciar. También puedes arrastrar un log guardado al panel de la izquierda.",
+# ---- drawer: issues, bookmarks, noise
+"Issues and bookmarks": "Problemas y marcadores",
+"The messages that repeat the most": "Los mensajes que más se repiten",
+"Noise": "Ruido",
+"Previous (Shift+F8 / Shift+F2)": "Anterior (Mayús+F8 / Mayús+F2)",
+"Next (F8 / F2)": "Siguiente (F8 / F2)",
+"Close": "Cerrar",
+"No issues found so far.": "Por ahora no se ha encontrado ningún problema.",
+"Only selected apps": "Solo las apps elegidas",
+"Crashes, native crashes, ANRs, Unity exceptions, out-of-memory errors, apps that die or are killed for low memory, and FPS drops on Quest show up here as they happen.": "Aquí aparecen, según ocurren, los crashes, crashes nativos, ANR, excepciones de Unity, errores de memoria, apps que mueren o que se cierran por falta de memoria, y caídas de FPS en Quest.",
+"Crash": "Crash",
+"Native crash": "Crash nativo",
+"Exception": "Excepción",
+"Out of memory": "Sin memoria",
+"App died": "App cerrada",
+"Low-memory kill": "Cerrada por memoria",
+"FPS drop": "Caída de FPS",
+"{0} Crash": "Crash: {0}",
+"{0} Native crash": "Crash nativo: {0}",
+"{0} ANR": "ANR: {0}",
+"{0} Exception": "Excepción: {0}",
+"{0} Out of memory": "Sin memoria: {0}",
+"{0} App died": "App cerrada: {0}",
+"{0} Low-memory kill": "Cerrada por memoria: {0}",
+"{0} FPS drop": "Caída de FPS: {0}",
+"Java crash in {0}": "Crash de Java en {0}",
+"Native crash in {0}": "Crash nativo en {0}",
+"OutOfMemoryError in {0}": "OutOfMemoryError en {0}",
+"Process died: {0}": "Proceso cerrado: {0}",
+"Killed for low memory: {0}": "Cerrada por falta de memoria: {0}",
+"FPS {0} for 3+ seconds": "FPS {0} durante más de 3 segundos",
+"unknown process": "proceso desconocido",
+"No more issues after this line": "No hay más problemas después de esta línea",
+"Back to the first one": "Vuelta al primero",
+"Back to the last one": "Vuelta al último",
+"No bookmarks yet. Select a line and press B.": "Aún no hay marcadores. Selecciona una línea y pulsa B.",
+"{0} bookmark": "{0} marcador",
+"{0} bookmarks": "{0} marcadores",
+"Clear all": "Borrar todos",
+"Bookmarks cleared": "Marcadores borrados",
+"Select a line and press": "Selecciona una línea y pulsa",
+"(or the Bookmark button in the line details) to keep it here. F2 and Shift+F2 jump between bookmarks.": "(o el botón Marcar del detalle de la línea) para guardarla aquí. F2 y Mayús+F2 saltan entre marcadores.",
+"Remove bookmark": "Quitar marcador",
+"Add a note…": "Añade una nota…",
+"Bookmarked. Add a note from the Bookmarks list.": "Marcada. Puedes añadirle una nota en la lista de Marcadores.",
+"Bookmark removed": "Marcador quitado",
+"Most repeated messages among the {0} shown.": "Mensajes que más se repiten entre las {0} líneas visibles.",
+"Refresh": "Actualizar",
+"Drag over the graph to look at just one part.": "Arrastra sobre el gráfico para ver solo una parte.",
+"Whole log": "Todo el log",
+"Messages over time": "Mensajes a lo largo del tiempo",
+"{0} · {1} messages": "{0} · {1} mensajes",
+"Show the activity graph": "Mostrar el gráfico de actividad",
+"Collapse multi-line messages": "Plegar los mensajes de varias líneas",
+"Show or hide the rest of this message": "Mostrar u ocultar el resto de este mensaje",
+"shown of {0} · {1} ignored · {2} collapsed ·": "mostradas de {0} · {1} ignoradas · {2} plegadas ·",
+# ---- attempts and marked moments
+"New attempt": "Nuevo intento",
+"Mark where a new try starts, to look at each one separately (N)": "Marca dónde empieza un intento nuevo, para ver cada uno por separado (N)",
+"Which attempt to look at": "Qué intento ver",
+"Attempt": "Intento",
+"Attempts": "Intentos",
+"Attempt {0}": "Intento {0}",
+"Attempt {0} started": "Intento {0} empezado",
+"All attempts": "Todos los intentos",
+"Outside the attempts": "Fuera de los intentos",
+"End of attempt {0}": "Fin del intento {0}",
+"Recording": "Grabación",
+"Recording now": "Grabando",
+"Headset recordings are an attempt": "Las grabaciones del visor son un intento",
+"The attempt covers exactly what's in the video, from the start of the recording to the end": "El intento abarca justo lo que se ve en el vídeo, desde que empieza la grabación hasta que termina",
+"Recording detected: attempt {0} started": "Grabación detectada: intento {0} empezado",
+"Attempt {0} ended with the recording": "Intento {0} terminado con la grabación",
+# ---- find and right-click menu
+"Find in the log": "Buscar en el log",
+"No matches": "Sin resultados",
+"Previous match (Shift+Enter)": "Resultado anterior (Mayús+Intro)",
+"Next match (Enter)": "Resultado siguiente (Intro)",
+"Close (Esc)": "Cerrar (Esc)",
+"Copy {0} lines": "Copiar {0} líneas",
+"Export the selected lines": "Exportar las líneas seleccionadas",
+"Copy only the message": "Copiar solo el mensaje",
+"Message copied": "Mensaje copiado",
+"Collapse message": "Plegar mensaje",
+"Expand message": "Desplegar mensaje",
+"Show only this process": "Mostrar solo este proceso",
+"Ignore this message": "Ignorar este mensaje",
+"View only this attempt": "Ver solo este intento",
+"View all attempts": "Ver todos los intentos",
+"Enter": "Intro",
+"OK": "OK",
+"Failed": "Fallido",
+"Start a capture first.": "Empieza antes una captura.",
+"Your tries, and what fails only in the failed ones": "Tus intentos, y qué falla solo en los fallidos",
+"No attempts yet.": "Aún no hay intentos.",
+"Tag each attempt as OK or Failed to compare them.": "Marca cada intento como OK o Fallido para compararlos.",
+"Press New attempt (or N) each time you try something, or start a screen recording in the headset: the attempt lasts as long as the recording. You can then look at one attempt on its own, and see which errors appear only in the ones that failed.": "Pulsa Nuevo intento (o N) cada vez que pruebes algo, o empieza a grabar la pantalla en el visor: el intento dura lo que dure la grabación. Después puedes ver un intento por separado y saber qué errores aparecen solo en los fallidos.",
+"View only this one": "Ver solo este",
+"Only in the failed attempts": "Solo en los intentos fallidos",
+"Every error and warning of the failed attempts also appears in one that went well.": "Todos los errores y avisos de los intentos fallidos aparecen también en alguno que salió bien.",
+"{0} issue": "{0} problema",
+"{0} issues": "{0} problemas",
+"Moment marked": "Momento marcado",
+"Moment marked at {0}": "Momento marcado a las {0}",
+"Screenshot of the marked moment": "Captura del momento marcado",
+"Headset screenshots mark a moment": "Las capturas del visor marcan un momento",
+"Take a screenshot with the controller to mark a moment without leaving the headset": "Haz una captura con el mando para marcar un momento sin quitarte el visor",
+"In the headset, take a screenshot with the controller: it marks that moment here, with the picture.": "En el visor, haz una captura con el mando: marca aquí ese momento, con la imagen.",
+"Ignore this message, whatever its numbers": "Ignorar este mensaje, sean cuales sean sus números",
+"Ignore message": "Ignorar mensaje",
+"Ignore everything with this tag": "Ignorar todo lo que tenga este tag",
+"Ignore tag {0}": "Ignorar tag {0}",
+"No repeated messages in what's shown. Nothing to clean up.": "No hay mensajes repetidos en lo que se ve. No hay nada que limpiar.",
+"That line is no longer in memory.": "Esa línea ya no está en memoria.",
+# ---- line details
+"Clear the search and show this line among everything around it (Enter or double-click a line)": "Quitar la búsqueda y ver esta línea entre todo lo que la rodea (Intro o doble clic en una línea)",
+"Show in context": "Ver en contexto",
+"Bookmark this line (B)": "Poner un marcador en esta línea (B)",
+"Bookmark": "Marcar",
+"Copy line": "Copiar línea",
+"Line copied": "Línea copiada",
+"Copied {0} line": "Copiada {0} línea",
+"Copied {0} lines": "Copiadas {0} líneas",
+"Show only this tag": "Mostrar solo este tag",
+"Ignore this tag": "Ignorar este tag",
+"Ignore similar text…": "Ignorar texto parecido…",
+"Edit the text, then press Add": "Edita el texto y pulsa Añadir",
+"That line is hidden by the source, level or ignore filters. Turn them off to see it.": "Esa línea está oculta por los filtros de origen, nivel o ignorar. Desactívalos para verla.",
+"The marked line doesn't match that search.": "La línea marcada no coincide con esa búsqueda.",
+"tag": "tag",
+"source": "origen",
+"(none)": "(ninguno)",
+# ---- device line and bug summary
+"battery": "batería",
+"not installed": "no instalada",
+"Log summary": "Resumen del log",
+"Device": "Visor",
+"Log": "Log",
+"{0} lines": "{0} líneas",
+"session {0}": "sesión {0}",
+"Issues detected ({0})": "Problemas detectados ({0})",
+"None": "Ninguno",
+"…and {0} more": "…y {0} más",
+"Bookmarked lines ({0})": "Líneas con marcador ({0})",
+}
+PAGE_SERVED = ""
+
 if __name__ == "__main__":
+    PAGE_SERVED = build_page()
     main()

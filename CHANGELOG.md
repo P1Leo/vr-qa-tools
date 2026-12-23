@@ -2,6 +2,26 @@
 
 ## VR Log Inspector
 
+### 1.13 · 2026-12-23
+
+**Desde el visor**
+
+- **Las grabaciones de pantalla son intentos:** al empezar a grabar en el visor empieza un intento, que termina con la grabación y abarca justo lo que se ve en el vídeo. El resumen del bug incluye el nombre del vídeo.
+- **Las capturas marcan momentos:** una captura hecha con el mando queda en el log, en su hora exacta, como fila destacada y como marcador con la imagen. Las apps propias pueden marcar un momento con una línea que empiece por `QA_MARK`.
+
+**Para investigar**
+
+- **Intentos:** también se pueden empezar a mano con **Nuevo intento** (tecla N). Se puede ver uno por separado: los problemas, el ruido, la exportación y el resumen del bug se limitan a él. Al marcarlos como OK o Fallido, la pestaña **Intentos** muestra los errores y avisos que aparecen solo en los fallidos.
+- **Gráfico de actividad:** mensajes por segundo, con los problemas, los intentos y los momentos marcados. Un clic salta a ese momento. Con la pestaña **Ruido** abierta, cada mensaje ruidoso tiene su color, y al arrastrar sobre el gráfico se analiza solo ese tramo.
+- **Buscar sin filtrar (Ctrl+F):** resalta los resultados y salta de uno a otro sin ocultar el resto del log. Admite `tag:`, `pid:` y `/regex/`.
+
+**Más cómodo**
+
+- **Interfaz en español:** automática según el idioma del navegador, o a elegir en **Apariencia → Idioma**. El resumen del bug sale en el idioma elegido. El log no se traduce.
+- **Mensajes de varias líneas plegados:** un error de Unity con su traza ocupa una sola línea, con una flecha para desplegarlo (o las teclas ← →). También en los `.log` abiertos desde archivo. Al copiar o exportar, el mensaje va completo.
+- **Menú de clic derecho** en las líneas: copiar, marcar, ver en contexto, desplegar, mostrar solo ese tag o proceso, e ignorar el mensaje o el tag.
+- El gráfico, el plegado, las capturas y las grabaciones se pueden desactivar.
+
 ### 1.10 · 2026-10-28
 
 - **Desplazamiento automático fiable:** la casilla pasa a llamarse **Auto-scroll** (antes *Follow*). Mientras está activada, la vista se mantiene en la última línea aunque se abra el panel de detalle, aparezca un aviso o cambie el tamaño del texto o de las filas. Antes, en esos casos dejaba de seguir el final sin avisar, o se desactivaba sola.
@@ -93,4 +113,4 @@
 ### 0.1 · 2026-10-21
 
 - Primera versión, en pruebas: graba a la vez logcat, vídeo (scrcpy o el grabador del visor), métricas de rendimiento y marcadores (notas, capturas, crashes, ANR, excepciones de Unity, caídas de FPS) y lo empaqueta en un zip con un informe HTML.
-- Aún no incluye las mejoras de VR Log Inspector 1.1–1.10 (temas, tamaño de texto, descarga automática de adb, lanzadores).
+- Aún no incluye las mejoras de VR Log Inspector 1.1–1.13 (temas, tamaño de texto, descarga automática de adb, lanzadores).

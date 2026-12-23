@@ -5,7 +5,7 @@ Solo usan la librería estándar de Python 3.8+ y adb.
 
 | Herramienta | Estado | Qué hace |
 | --- | --- | --- |
-| [`vr-log-inspector/`](vr-log-inspector/) | 1.10 | Visor de logcat en directo en el navegador: filtro por app, búsqueda, palabras ignoradas, detección de crashes y ANR, marcadores, contexto de una línea, exportación, uso por Wi-Fi, temas y tamaño de texto. |
+| [`vr-log-inspector/`](vr-log-inspector/) | 1.13 | Visor de logcat en directo en el navegador: filtro por app, búsqueda, palabras ignoradas, detección de crashes y ANR, intentos, momentos marcados desde el visor, gráfico de actividad, marcadores, contexto de una línea, exportación, uso por Wi-Fi, temas y tamaño de texto. |
 | [`vr-session-recorder/`](vr-session-recorder/) | 0.1, en pruebas | Graba una sesión de bug (log, vídeo, métricas y marcadores) y la empaqueta en un zip con un informe HTML. |
 
 La documentación de uso de VR Log Inspector está en Notion. Los cambios de cada versión, en [CHANGELOG.md](CHANGELOG.md).
@@ -57,6 +57,15 @@ python build_release.py --update-source "\\servidor\compartido\VR Log Inspector"
 ```
 
 La actualización solo sustituye `vr_log_inspector.py` y `README.txt` (deja una copia `.bak` de la versión anterior). Los lanzadores no se tocan porque pueden estar en uso; si una versión los cambia, hay que descargar el paquete completo.
+
+## Traducciones
+
+La interfaz está escrita en inglés y el español se aplica encima, traduciendo cada texto cuando aparece en la página. Las traducciones están en el diccionario `ES_TEXT` de `vr-log-inspector/vr_log_inspector.py`:
+
+- La clave es el texto en inglés **exactamente** como se ve en la página; el valor, su traducción.
+- Las partes que cambian se escriben `{0}`, `{1}`…: por ejemplo `"Capturing from {0}": "Capturando de {0}"`.
+- Un texto sin traducción se muestra en inglés, así que añadir un botón o un mensaje nuevo no rompe nada: solo hay que añadir su entrada al diccionario.
+- El log, los mensajes de las líneas, las palabras ignoradas y el código (`<code>`) no se traducen nunca.
 
 ## Comprobaciones
 
